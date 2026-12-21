@@ -57,6 +57,13 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
         rate = rates[0] if rates else None
         if not rate:
             continue
+        evidence_sources: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for source in [*free_rows, *rates]:
+            source_url = source.get("url")
+            if isinstance(source_url, str) and source_url not in seen_urls:
+                seen_urls.add(source_url)
+                evidence_sources.append({"url": source_url, "fact": str(source.get("fact", ""))})
         listed = next((s for s in source_rows if s.get("provider") == provider.get("name")
                        and s.get("model") == model.get("id") and s.get("fact") == "listed"), None)
         base = str(provider.get("baseUrl", "")).rstrip("/")
@@ -85,6 +92,7 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
             "daily_token_limit": 20000,
             "source_date": data.get("lastUpdated"),
             "free_source_url": free["url"],
+            "evidence_sources": evidence_sources,
             "free_source_value": free.get("value", ""),
             "free_source_quote": free.get("quote", ""),
             "rate_limit_source_url": (rate or {}).get("url"),

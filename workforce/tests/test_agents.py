@@ -4,6 +4,7 @@ import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
 from workforce import agents
@@ -18,6 +19,40 @@ class WorkforceTests(unittest.TestCase):
         for url in ("http://en.wikipedia.org", "https://127.0.0.1/",
                     "https://example.com/", "https://169.254.169.254/"):
             self.assertIn("blocked", agents.docs(url))
+
+    def test_gateway_reader_extracts_html_with_two_mib_limit(self):
+        class Response(io.BytesIO):
+            status = 200
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = Message()
+                self.headers["Content-Type"] = "text/html; charset=utf-8"
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        with patch.object(agents.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]), \
+                patch.object(agents, "OPENER") as opener:
+            opener.open.return_value = Response(
+                b"<html><script>do not read</script><nav>nav words</nav><main><p>free models</p>"
+                b"<p>no API key; 200 requests per hour per IP</p></main></html>")
+            page = json.loads(agents.gateway_docs("https://kilo.ai/docs/gateway/authentication"))
+            self.assertIn("free models no API key; 200 requests per hour per IP", page["text"])
+            self.assertNotIn("do not read", page["text"])
+            self.assertNotIn("nav words", page["text"])
+            self.assertEqual(page["content_type"], "text/html")
+            opener.open.assert_called_once()
+
+            opener.reset_mock()
+            opener.open.return_value = Response(b"x" * (agents.GATEWAY_DOC_MAX_BYTES + 1))
+            too_large = agents.gateway_docs("https://kilo.ai/docs/gateway/authentication")
+            self.assertIn("2 MiB", too_large)
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], agents.GATEWAY_DOC_TIMEOUT)
+
+    def test_gateway_reader_keeps_ssrf_and_domain_checks(self):
+        with patch.object(agents, "OPENER") as opener, patch.object(agents.socket, "getaddrinfo") as resolve:
+            self.assertIn("blocked", agents.gateway_docs("https://127.0.0.1/private"))
+            self.assertIn("blocked", agents.gateway_docs("https://unrelated.example/terms"))
+            opener.open.assert_not_called()
+            resolve.assert_not_called()
 
     def test_approval_is_required(self):
         with patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "no"}):
@@ -145,7 +180,7 @@ class WorkforceTests(unittest.TestCase):
             value = kilo if "kilo.ai" in url else ovh
             return json.dumps({"url": url, "text": value})
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "docs", side_effect=fake_docs), \
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "gateway_docs", side_effect=fake_docs), \
                     patch.object(agents, "_probe_keyless_provider", return_value=(True, "mock completion")), \
                     patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
                 report = agents.discover_gateway(probe=True)
@@ -166,6 +201,58 @@ class WorkforceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "exact catalogue free model"):
                     agents.gateway_providers()
 
+    def test_gateway_discovery_tries_alternative_official_sources(self):
+        candidate = next(p for p in catalogue_candidates(agents.ROOT) if p["name"] == "Kilo Code")
+        first = "https://kilo.ai/docs/gateway/large-page"
+        second = "https://www.kilo.ai/docs/gateway/usage"
+        candidate["evidence_sources"] = [{"url": first, "fact": "freeTier"},
+                                         {"url": second, "fact": "rateLimit"}]
+        quote = ("Free models are available without an API key. The gateway is limited to "
+                 "200 requests per hour per IP.")
+        def fake_gateway_docs(url):
+            if url == first:
+                return "document too large for safe 2 MiB gateway reader"
+            return json.dumps({"url": url, "text": quote})
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), \
+                    patch.object(agents, "catalogue_candidates", return_value=[candidate]), \
+                    patch.object(agents, "gateway_docs", side_effect=fake_gateway_docs):
+                report = agents.discover_gateway()
+                item = report["candidates"][0]
+                self.assertTrue(item["terms_verified"])
+                self.assertEqual(item["terms_verification_method"], "automated-official-document")
+                self.assertEqual(item["terms_sources_used"], [second])
+                self.assertEqual(item["documentation_checks"][0]["status"],
+                                 "document too large for safe 2 MiB gateway reader")
+
+    def test_gateway_manual_evidence_can_recover_failed_fetch_without_auto_approval(self):
+        quote = ("Free models are available without an API key. The gateway is limited to "
+                 "200 requests per hour per IP.")
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), \
+                    patch.object(agents, "gateway_docs", return_value="document unavailable or blocked"), \
+                    patch.object(agents, "_probe_keyless_provider", return_value=(True, "mock completion")) as probe, \
+                    patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
+                with self.assertRaisesRegex(RuntimeError, "pass --confirm-official-source"):
+                    agents.record_manual_gateway_evidence(
+                        "Kilo Code", "https://kilo.ai/docs/gateway/authentication", quote, False)
+                with self.assertRaisesRegex(RuntimeError, "allowlisted official host"):
+                    agents.record_manual_gateway_evidence(
+                        "Kilo Code", "https://fake-kilo.example/terms", quote, True)
+                evidence = agents.record_manual_gateway_evidence(
+                    "Kilo Code", "https://kilo.ai/docs/gateway/authentication", quote, True)
+                self.assertEqual(evidence["verification_method"], "manual-owner-review")
+                report = agents.discover_gateway(probe=True)
+                kilo = next(p for p in report["candidates"] if p["name"] == "Kilo Code")
+                self.assertTrue(kilo["terms_verified"] and kilo["availability_verified"])
+                self.assertEqual(kilo["terms_verification_method"], "manual-owner-review")
+                self.assertIn("automation did not retrieve", kilo["terms_check"])
+                self.assertEqual(probe.call_count, 1)
+                with self.assertRaisesRegex(RuntimeError, "pass --confirm-eligibility"):
+                    agents.approve_discovered_keyless_gateway(False)
+                self.assertEqual(agents.approve_discovered_keyless_gateway(True), ["Kilo Code"])
+                self.assertEqual([p["name"] for p in agents.gateway_providers()], ["Kilo Code"])
+
     def test_gateway_approval_rejects_stale_live_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -179,7 +266,7 @@ class WorkforceTests(unittest.TestCase):
     def test_gateway_does_not_probe_when_official_source_is_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), \
-                    patch.object(agents, "docs", return_value="document unavailable or blocked") as docs, \
+                    patch.object(agents, "gateway_docs", return_value="document unavailable or blocked") as docs, \
                     patch.object(agents, "_probe_keyless_provider") as probe:
                 report = agents.discover_gateway(probe=True)
                 self.assertEqual(docs.call_count, 2)
