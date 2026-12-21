@@ -5,9 +5,9 @@ Python 3.11+ standard library only. Nothing here auto-executes on GitHub.
 from __future__ import annotations
 
 import argparse
+import json
 import html
 import ipaddress
-import json
 import os
 import re
 import socket
@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,9 +35,12 @@ ROLES = {
     "marketing": "investigate honest, compliant income opportunities; never send external messages",
     "finance": "forecast zero-euro usage and quotas; never initiate financial actions",
 }
+INITIAL_RESEARCH_MISSION = ("research legitimate income opportunities in Germany that may not require a Gewerbe; "
+                            "check official German sources, distinguish Freiberufler from Gewerbe and do not assume "
+                            "any activity is exempt; produce a sourced report with uncertainty")
 START = {
     "ceo": "coordinate the first seven tasks; identify the top three blockers and delegate up to two focused follow-ups",
-    "researcher": "compare free model providers in the repository catalogue; label all claims as unverified until official evidence is checked",
+    "researcher": INITIAL_RESEARCH_MISSION,
     "developer": "review how to build a multi-provider freeai fusion gateway with zero paid fallback; propose a testable implementation",
     "designer": "design a useful single-page dashboard for seven employees, tasks, results and api quota warnings",
     "legal": "compile provider eligibility checks: commercial rights, age, eu availability, data training, logs and trial-only conditions",
@@ -49,17 +52,73 @@ ALLOWED_DOCS = {
     "openrouter.ai", "developers.cloudflare.com", "docs.z.ai",
     "docs.bigmodel.cn", "kilo.ai", "www.ovhcloud.com",
     "help.ovhcloud.com", "docs.cohere.com", "docs.mistral.ai",
-}
-ALLOWED_LLM_HOSTS = {
-    "oai.endpoints.kepler.ai.cloud.ovh.net", "api.groq.com",
-    "openrouter.ai", "api.z.ai", "api.cloudflare.com",
-    "generativelanguage.googleapis.com",
+    "gesetze-im-internet.de", "www.gesetze-im-internet.de",
+    "existenzgruender.de", "www.existenzgruender.de",
+    "elster.de", "www.elster.de", "bundesfinanzministerium.de",
+    "www.bundesfinanzministerium.de", "ihk.de", "www.ihk.de",
 }
 MAX_STEPS = 5
 MAX_DELEGATIONS = 2
 MAX_DEPTH = 2
 MAX_TASKS = 100
 _last_request = 0.0
+
+
+def gateway_providers() -> list[dict[str, Any]]:
+    """Load owner-selected OpenAI-compatible free providers from JSON env config.
+
+    Limits are local hard caps, not provider-published limits. The owner must
+    confirm current provider terms before setting free=true and enabling work.
+    """
+    raw = os.getenv("LLM_GATEWAY_PROVIDERS", "[]")
+    try:
+        configs = json.loads(raw)
+    except ValueError as error:
+        raise RuntimeError("LLM_GATEWAY_PROVIDERS must be valid JSON") from error
+    if not isinstance(configs, list):
+        raise RuntimeError("LLM_GATEWAY_PROVIDERS must be a JSON array")
+    data = json.loads((ROOT / "data.json").read_text(encoding="utf-8"))
+    known_hosts = set()
+    for provider in data.get("providers", []):
+        url = provider.get("baseUrl", "")
+        try:
+            host = urllib.parse.urlsplit(url).hostname
+            if host:
+                known_hosts.add(host.lower())
+        except ValueError:
+            pass
+    result = []
+    names = set()
+    for item in configs:
+        if not isinstance(item, dict):
+            raise RuntimeError("each gateway provider must be an object")
+        name, base, model = (item.get(k) for k in ("name", "base_url", "model"))
+        try:
+            parts = urllib.parse.urlsplit(str(base or ""))
+            port = parts.port
+        except ValueError as error:
+            raise RuntimeError("gateway provider URL is invalid") from error
+        if (not isinstance(name, str) or not name or name in names
+                or not isinstance(model, str) or not model
+                or parts.scheme != "https" or parts.hostname not in known_hosts
+                or port not in (None, 443) or parts.username or parts.password
+                or parts.query or parts.fragment
+                or not item.get("free") is True
+                or not item.get("terms_verified") is True):
+            raise RuntimeError("gateway provider needs a unique name, HTTPS catalogue host, free=true and terms_verified=true")
+        req_limit = item.get("daily_request_limit")
+        token_limit = item.get("daily_token_limit")
+        if (not isinstance(req_limit, int) or isinstance(req_limit, bool) or req_limit < 1
+                or not isinstance(token_limit, int) or isinstance(token_limit, bool) or token_limit < 1):
+            raise RuntimeError("each provider requires positive integer daily request/token limits")
+        key_env = item.get("api_key_env", "")
+        if not isinstance(key_env, str) or (key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env)):
+            raise RuntimeError("api_key_env must be an environment variable name")
+        names.add(name)
+        result.append({"name": name, "base_url": str(base).rstrip("/"), "model": model,
+                       "api_key_env": key_env, "daily_request_limit": req_limit,
+                       "daily_token_limit": token_limit})
+    return result
 
 
 def now() -> str:
@@ -78,6 +137,21 @@ def db() -> sqlite3.Connection:
     conn.execute("""CREATE TABLE IF NOT EXISTS observations (
         id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, kind TEXT NOT NULL,
         body TEXT NOT NULL, created TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS provider_usage (
+        provider TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
+        tokens INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+        cooldown_until REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(provider, day))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS discord_deliveries (
+        task_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS daily_reports (
+        report_day TEXT PRIMARY KEY, sent_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS approvals (
+        id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, kind TEXT NOT NULL,
+        details TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+        requested TEXT NOT NULL, resolved TEXT, resolver TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS worker_lock (
+        id INTEGER PRIMARY KEY CHECK(id=1), pid INTEGER NOT NULL, started TEXT NOT NULL)""")
     conn.commit()
     return conn
 
@@ -86,6 +160,11 @@ def enqueue(conn: sqlite3.Connection, role: str, instruction: str,
             depth: int = 0, parent_id: int | None = None) -> int:
     if role not in ROLES or not instruction.strip() or len(instruction) > 1600:
         raise ValueError("invalid employee or task (max 1600 characters)")
+    if parent_id is not None:
+        existing = conn.execute("SELECT id FROM tasks WHERE parent_id=? AND role=? AND instruction=? "
+                                "ORDER BY id LIMIT 1", (parent_id, role, instruction.strip())).fetchone()
+        if existing:
+            return int(existing[0])
     if conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] >= MAX_TASKS:
         raise ValueError("global 100-task safety cap reached")
     cur = conn.execute(
@@ -95,10 +174,31 @@ def enqueue(conn: sqlite3.Connection, role: str, instruction: str,
     return int(cur.lastrowid)
 
 
+def request_approval(conn: sqlite3.Connection, task_id: int, kind: str, details: str) -> int:
+    allowed = {"publish", "customer_contact", "spending", "contract"}
+    if kind not in allowed or not details.strip() or len(details) > 1600:
+        raise ValueError("approval kind/details invalid")
+    cur = conn.execute("INSERT INTO approvals(task_id,kind,details,requested) VALUES(?,?,?,?)",
+                       (task_id, kind, details.strip(), now()))
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def resolve_approval(conn: sqlite3.Connection, approval_id: int, approved: bool,
+                     resolver: str) -> bool:
+    status = "approved" if approved else "rejected"
+    cur = conn.execute("UPDATE approvals SET status=?,resolved=?,resolver=? WHERE id=? AND status='pending'",
+                       (status, now(), resolver[:120], approval_id))
+    conn.commit()
+    return cur.rowcount == 1
+
+
 def init(conn: sqlite3.Connection) -> list[int]:
-    if conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]:
-        return []
-    return [enqueue(conn, role, instruction) for role, instruction in START.items()]
+    if not conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]:
+        return [enqueue(conn, role, instruction) for role, instruction in START.items()]
+    exists = conn.execute("SELECT 1 FROM tasks WHERE role='researcher' AND instruction=? LIMIT 1",
+                          (INITIAL_RESEARCH_MISSION,)).fetchone()
+    return [] if exists else [enqueue(conn, "researcher", INITIAL_RESEARCH_MISSION)]
 
 
 def catalogue(query: str) -> str:
@@ -187,23 +287,86 @@ def docs(url: str) -> str:
         return "document unavailable or blocked"
 
 
-def config() -> tuple[str, str, str]:
+def config() -> list[dict[str, Any]]:
     if os.getenv("LLM_APPROVED_FOR_USE", "no").lower() != "yes":
-        raise RuntimeError("model disabled; verify eligibility/terms, then set LLM_APPROVED_FOR_USE=yes")
-    base = os.getenv("LLM_BASE_URL", "").rstrip("/")
-    model = os.getenv("LLM_MODEL", "")
-    token = os.getenv("LLM_API_KEY", "")
-    parts = urllib.parse.urlsplit(base)
-    if (parts.scheme != "https" or parts.hostname not in ALLOWED_LLM_HOSTS
-            or parts.port not in (None, 443) or parts.username or parts.password or not model):
-        raise RuntimeError("configure a supported HTTPS LLM_BASE_URL and LLM_MODEL")
-    return base, model, token
+        raise RuntimeError("model disabled; verify terms and eligibility, then set LLM_APPROVED_FOR_USE=yes")
+    providers = gateway_providers()
+    if not providers:
+        raise RuntimeError("configure at least one free, terms-verified LLM_GATEWAY_PROVIDERS entry")
+    if not any(not p["api_key_env"] or os.getenv(p["api_key_env"]) for p in providers):
+        raise RuntimeError("none of the configured providers has its required API key environment variable set")
+    return providers
+
+
+def provider_status() -> list[dict[str, Any]]:
+    providers = gateway_providers()
+    day = datetime.now(timezone.utc).date().isoformat()
+    conn = db()
+    try:
+        result = []
+        for provider in providers:
+            row = conn.execute("SELECT requests,tokens,failures,cooldown_until FROM provider_usage "
+                               "WHERE provider=? AND day=?", (provider["name"], day)).fetchone()
+            reqs, tokens, failed, cooldown = (int(row[0]), int(row[1]), int(row[2]), float(row[3])) if row else (0, 0, 0, 0)
+            if provider["api_key_env"] and not os.getenv(provider["api_key_env"]):
+                health = "credential-missing"
+            elif cooldown > time.time():
+                health = "cooldown"
+            elif reqs == 0:
+                health = "untested"
+            elif reqs == failed:
+                health = "failed"
+            else:
+                health = "healthy"
+            result.append({"name": provider["name"], "model": provider["model"], "health": health,
+                           "requests_today": reqs, "request_limit": provider["daily_request_limit"],
+                           "tokens_today": tokens, "token_limit": provider["daily_token_limit"]})
+        return result
+    finally:
+        conn.close()
+
+
+def quota_available(conn: sqlite3.Connection, provider: dict[str, Any], day: str) -> tuple[bool, int]:
+    row = conn.execute("SELECT requests,tokens,cooldown_until FROM provider_usage WHERE provider=? AND day=?",
+                       (provider["name"], day)).fetchone()
+    requests, tokens, cooldown = (int(row[0]), int(row[1]), float(row[2])) if row else (0, 0, 0.0)
+    if requests >= provider["daily_request_limit"] or tokens >= provider["daily_token_limit"] or cooldown > time.time():
+        return False, 0
+    return True, provider["daily_token_limit"] - tokens
+
+
+def _record_provider(conn: sqlite3.Connection, provider: str, day: str, *, tokens: int = 0,
+                     failure: bool = False, request: bool = True) -> None:
+    increment = 1 if request else 0
+    conn.execute("""INSERT INTO provider_usage(provider,day,requests,tokens,failures,cooldown_until)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(provider,day) DO UPDATE SET
+        requests=requests+excluded.requests,tokens=MAX(0,tokens+excluded.tokens),failures=failures+excluded.failures,
+        cooldown_until=MAX(cooldown_until,excluded.cooldown_until)""",
+        (provider, day, increment, tokens, int(failure), time.time() + (300 if failure else 0)))
+    conn.commit()
+
+
+def _reserve_provider(conn: sqlite3.Connection, provider: dict[str, Any], day: str,
+                      estimated_prompt: int) -> int | None:
+    """Atomically reserve request and worst-case prompt/output tokens."""
+    conn.execute("BEGIN IMMEDIATE")
+    available, remaining = quota_available(conn, provider, day)
+    if not available:
+        conn.rollback()
+        return None
+    max_tokens = min(700, remaining - estimated_prompt)
+    if max_tokens < 32:
+        conn.rollback()
+        return None
+    _record_provider(conn, provider["name"], day, request=True,
+                     tokens=estimated_prompt + max_tokens)
+    return max_tokens
 
 
 def complete(messages: list[dict[str, str]]) -> str:
-    """OpenAI-compatible chat-completions API, no fallback to paid models."""
+    """Bounded OpenAI-compatible free-only gateway with persistent quota accounting."""
     global _last_request
-    base, model, token = config()
+    providers = config()
     interval = max(35, int(os.getenv("LLM_MIN_INTERVAL_SECONDS", "35")))
     gap = _last_request + interval - time.monotonic()
     if _last_request and gap > 0:
@@ -211,28 +374,56 @@ def complete(messages: list[dict[str, str]]) -> str:
     if (STATE / "STOP").exists():
         raise RuntimeError("stopped by user")
     _last_request = time.monotonic()
-    payload = json.dumps({
-        "model": model, "messages": messages, "max_tokens": 700, "temperature": 0.2
-    }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "SevenAgentWorkforce/0.1"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    request = urllib.request.Request(
-        base + "/chat/completions", data=payload, headers=headers, method="POST")
+    day = datetime.now(timezone.utc).date().isoformat()
+    conn = db()
+    failures: list[str] = []
     try:
-        with OPENER.open(request, timeout=60) as response:
-            response_data = response.read(150001)
-            if len(response_data) > 150000:
-                raise RuntimeError("model response exceeded limit")
-            parsed = json.loads(response_data)
-            output = parsed["choices"][0]["message"]["content"]
-            if not isinstance(output, str):
-                raise ValueError("non-text model response")
-            return output
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(f"provider returned HTTP {error.code}; no retries") from None
-    except (urllib.error.URLError, TimeoutError):
-        raise RuntimeError("model provider unavailable") from None
+        for provider in providers:
+            # Keep enough room for prompt + completion under the owner's token cap.
+            estimated_prompt = sum(len(m.get("content", "").encode("utf-8")) for m in messages) // 3 + 32
+            headers = {"Content-Type": "application/json", "User-Agent": "SevenAgentWorkforce/0.1"}
+            key_env = provider["api_key_env"]
+            token = os.getenv(key_env, "") if key_env else ""
+            if key_env and not token:
+                failures.append(provider["name"] + ": credential missing")
+                continue
+            max_tokens = _reserve_provider(conn, provider, day, estimated_prompt)
+            if max_tokens is None:
+                continue
+            payload = json.dumps({"model": provider["model"], "messages": messages,
+                                  "max_tokens": max_tokens, "temperature": 0.2}).encode("utf-8")
+            if token:
+                headers["Authorization"] = "Bearer " + token
+            request = urllib.request.Request(provider["base_url"] + "/chat/completions",
+                                             data=payload, headers=headers, method="POST")
+            try:
+                with OPENER.open(request, timeout=60) as response:
+                    response_data = response.read(150001)
+                if len(response_data) > 150000:
+                    raise ValueError("response exceeded size limit")
+                parsed = json.loads(response_data)
+                output = parsed["choices"][0]["message"]["content"]
+                if not isinstance(output, str) or not output.strip():
+                    raise ValueError("provider returned no text")
+                usage = parsed.get("usage", {})
+                if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), (int, float)):
+                    used_tokens = usage["total_tokens"]
+                else:
+                    used_tokens = estimated_prompt + max_tokens  # conservative when providers omit usage
+                used_tokens = int(used_tokens) if isinstance(used_tokens, (int, float)) else 0
+                if used_tokens < 0:
+                    raise ValueError("invalid provider usage")
+                reserved = estimated_prompt + max_tokens
+                _record_provider(conn, provider["name"], day, tokens=used_tokens - reserved, request=False)
+                return output
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError,
+                    KeyError, TypeError, json.JSONDecodeError):
+                # Count every attempted request, then cool down this provider before failover.
+                _record_provider(conn, provider["name"], day, failure=True, request=False)
+                failures.append(provider["name"] + ": request failed")
+        raise RuntimeError("no eligible free provider available" + (" (" + "; ".join(failures) + ")" if failures else ""))
+    finally:
+        conn.close()
 
 
 def action_json(raw: str) -> dict[str, Any]:
@@ -249,7 +440,8 @@ def action_json(raw: str) -> dict[str, Any]:
         # Some models wrap their JSON in markdown fences.
         value = re.sub(r"^" + chr(96) * 3 + r"(?:json)?\s*|\s*" + chr(96) * 3 + r"$", "", value).strip()
         item = json.loads(value)
-    if not isinstance(item, dict) or item.get("action") not in {"catalogue", "docs", "delegate", "finish"}:
+    if not isinstance(item, dict) or item.get("action") not in {
+            "catalogue", "docs", "delegate", "finish", "request_approval"}:
         raise ValueError("unsupported action")
     return item
 
@@ -274,7 +466,9 @@ def perform(conn: sqlite3.Connection, task: sqlite3.Row) -> tuple[str, str]:
         '{"action":"catalogue","query":"words"}, '
         '{"action":"docs","url":"https://official.site/docs/page"}, '
         '{"action":"delegate","role":"researcher","task":"precise follow-up"}, '
-        '{"action":"finish","result":"concise sourced report with uncertainty and next steps"}. '
+        '{"action":"finish","result":"concise sourced report with uncertainty and next steps"}, '
+        '{"action":"request_approval","kind":"publish|customer_contact|spending|contract",'
+        '"details":"what needs owner approval"}. Approval records intent and never performs the action. '
         "only cite sources you actually saw. the catalogue is unverified. "
         "prefer finish over repeating tools. no more than five total actions."
     )
@@ -304,6 +498,13 @@ def perform(conn: sqlite3.Connection, task: sqlite3.Row) -> tuple[str, str]:
             tool_result = catalogue(str(decision.get("query", ""))[:120])
         elif kind == "docs":
             tool_result = docs(str(decision.get("url", ""))[:1000])
+        elif kind == "request_approval":
+            try:
+                approval_id = request_approval(conn, task_id, str(decision.get("kind", "")),
+                                               str(decision.get("details", "")))
+                tool_result = f"owner approval #{approval_id} recorded as pending; no external action was performed"
+            except ValueError as error:
+                tool_result = "approval request rejected: " + str(error)
         else:
             target = str(decision.get("role", ""))
             question = str(decision.get("task", ""))
@@ -327,11 +528,24 @@ def run_one(conn: sqlite3.Connection) -> tuple[int, str] | None:
     config()  # do not change the queue until configuration is explicitly approved
     if (STATE / "STOP").exists():
         return None
+    conn.execute("BEGIN IMMEDIATE")
+    lock = conn.execute("SELECT pid FROM worker_lock WHERE id=1").fetchone()
+    if lock and int(lock[0]) != os.getpid():
+        try:
+            os.kill(int(lock[0]), 0)
+            conn.rollback()
+            return None
+        except ProcessLookupError:
+            conn.execute("DELETE FROM worker_lock WHERE id=1")
     task = conn.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
     if task is None:
+        conn.rollback()
         return None
     tid = int(task["id"])
-    conn.execute("UPDATE tasks SET state='running',updated=? WHERE id=?", (now(), tid))
+    cur = conn.execute("UPDATE tasks SET state='running',updated=? WHERE id=? AND state='queued'", (now(), tid))
+    if cur.rowcount != 1:
+        conn.rollback()
+        return None
     conn.commit()
     try:
         status, result = perform(conn, task)
@@ -341,6 +555,57 @@ def run_one(conn: sqlite3.Connection) -> tuple[int, str] | None:
                  (status, result, now(), tid))
     conn.commit()
     return tid, status
+
+
+def run_worker(poll_seconds: float) -> None:
+    if poll_seconds < 1 or poll_seconds > 300:
+        raise ValueError("worker poll interval must be between 1 and 300 seconds")
+    # Tasks can only write local observations/results and enqueue bounded subtasks.
+    # Requeue interrupted work; delegation enqueue is idempotent per parent/task.
+    config()  # Fail fast before entering the continuous loop.
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT pid FROM worker_lock WHERE id=1").fetchone()
+        if existing:
+            try:
+                os.kill(int(existing[0]), 0)
+                conn.rollback()
+                raise RuntimeError("another local worker appears active")
+            except ProcessLookupError:
+                conn.execute("DELETE FROM worker_lock WHERE id=1")
+            except PermissionError:
+                conn.rollback()
+                raise RuntimeError("another local worker owns the worker lock")
+        conn.execute("INSERT OR REPLACE INTO worker_lock(id,pid,started) VALUES(1,?,?)", (os.getpid(), now()))
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+        changed = conn.execute("UPDATE tasks SET state='queued',updated=? WHERE state='running' AND updated<?",
+                               (now(), cutoff)).rowcount
+        if changed:
+            observe(conn, 0, "worker", f"requeued {changed} task(s) interrupted for over 30 minutes")
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"continuous workforce active; poll={poll_seconds:g}s; Ctrl+C to stop")
+    try:
+        while True:
+            if not (STATE / "STOP").exists():
+                local = db()
+                try:
+                    result = run_one(local)
+                finally:
+                    local.close()
+                if result:
+                    print(f"task #{result[0]}: {result[1]}", flush=True)
+                    continue
+            time.sleep(poll_seconds)
+    except KeyboardInterrupt:
+        print("worker stopped by keyboard interrupt")
+    finally:
+        conn = db()
+        conn.execute("DELETE FROM worker_lock WHERE id=1 AND pid=?", (os.getpid(),))
+        conn.commit()
+        conn.close()
 
 
 def task_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -384,6 +649,10 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
                         "ORDER BY id DESC LIMIT 50")]
                 finally:
                     local.close()
+                try:
+                    providers = provider_status()
+                except RuntimeError:
+                    providers = []
                 self._json(200, {"employees": [
                     {"id": role, "name": role.title(),
                      "status": ("working" if any(t["role"] == role and t["state"] == "running" for t in rows)
@@ -391,7 +660,7 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
                                 else "idle"),
                      "completed": sum(t["role"] == role and t["state"] == "done" for t in rows)}
                     for role in ROLES], "tasks": rows, "activity": activities,
-                    "stopped": (STATE / "STOP").exists()})
+                    "stopped": (STATE / "STOP").exists(), "providers": providers})
                 return
             if self.path not in {"/", "/index.html"}:
                 self.send_error(404)
@@ -480,8 +749,16 @@ def main() -> int:
     run = sub.add_parser("run")
     run.add_argument("--once", action="store_true")
     run.add_argument("--max-tasks", type=int, default=7)
+    worker = sub.add_parser("worker", help="continuously process queued local tasks")
+    worker.add_argument("--poll-seconds", type=float, default=5)
     sub.add_parser("status")
     sub.add_parser("results")
+    sub.add_parser("providers")
+    sub.add_parser("approvals")
+    approve = sub.add_parser("approve")
+    approve.add_argument("approval_id", type=int)
+    reject = sub.add_parser("reject")
+    reject.add_argument("approval_id", type=int)
     sub.add_parser("stopall")
     sub.add_parser("resume")
     site = sub.add_parser("dashboard")
@@ -497,6 +774,22 @@ def main() -> int:
                          ensure_ascii=False, indent=2))
     elif args.command == "results":
         print(json.dumps(task_rows(conn), ensure_ascii=False, indent=2))
+    elif args.command == "providers":
+        try:
+            print(json.dumps(provider_status(), ensure_ascii=False, indent=2))
+        except RuntimeError as error:
+            print("gateway not configured: " + str(error), file=sys.stderr)
+            conn.close()
+            return 2
+    elif args.command == "approvals":
+        print(json.dumps([dict(row) for row in conn.execute("SELECT * FROM approvals ORDER BY id")],
+                         ensure_ascii=False, indent=2))
+    elif args.command in {"approve", "reject"}:
+        ok = resolve_approval(conn, args.approval_id, args.command == "approve", "local-owner-cli")
+        print("approval recorded" if ok else "no pending approval with that id")
+        if not ok:
+            conn.close()
+            return 1
     elif args.command == "stopall":
         (STATE / "STOP").touch()
         print("stop marker created; current in-flight request may finish")
@@ -505,6 +798,12 @@ def main() -> int:
         print("stop marker cleared; run explicitly to start work")
     elif args.command == "dashboard":
         dashboard(conn, "127.0.0.1", args.port)
+    elif args.command == "worker":
+        try:
+            run_worker(args.poll_seconds)
+        except (RuntimeError, ValueError) as error:
+            print("not started: " + str(error), file=sys.stderr)
+            return 2
     else:
         try:
             config()
