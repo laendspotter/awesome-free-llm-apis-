@@ -23,7 +23,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from .gateway_catalogue import assert_evidence_is_current, catalogue_candidates
+from .gateway_catalogue import assert_evidence_is_current, catalogue_candidates, is_explicitly_free_kilo_model
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("WORKFORCE_HOME", str(Path(__file__).resolve().parent / ".state")))
@@ -88,7 +88,7 @@ def gateway_providers() -> list[dict[str, Any]]:
         raise RuntimeError("generated gateway provider config must be a JSON array")
     candidates = catalogue_candidates(ROOT)
     assert_evidence_is_current(candidates)
-    known = {(p["name"], p["base_url"], p["model"]): p for p in candidates
+    known = {(p["name"], p["base_url"]): p for p in candidates
              if p.get("keyless") is True and p.get("free") is True}
     report_path = STATE / "gateway-discovery.json"
     if not report_path.exists():
@@ -109,8 +109,17 @@ def gateway_providers() -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise RuntimeError("each gateway provider must be an object")
         name, base, model = (item.get(k) for k in ("name", "base_url", "model"))
-        candidate = known.get((name, base, model))
+        candidate = known.get((name, base))
         test = tested.get((name, base, model))
+        model_verified = (candidate is not None and model == candidate["model"])
+        if candidate is not None and candidate["name"] == "Kilo Code":
+            live_models = test.get("available_free_models", []) if isinstance(test, dict) else []
+            selected = test.get("selected_model") if isinstance(test, dict) else None
+            model_verified = (isinstance(test, dict) and test.get("model_list_verified") is True
+                              and selected == model and is_explicitly_free_kilo_model({"id": model})
+                              and any(isinstance(row, dict) and row.get("id") == model
+                                      and row.get("free") is True and row.get("listed") is True
+                                      for row in live_models))
         try:
             parts = urllib.parse.urlsplit(str(base or ""))
             port = parts.port
@@ -118,7 +127,8 @@ def gateway_providers() -> list[dict[str, Any]]:
             raise RuntimeError("gateway provider URL is invalid") from error
         if (not isinstance(name, str) or not name or name in names
                 or not isinstance(model, str) or not model
-                or candidate is None or parts.scheme != "https" or parts.hostname != urllib.parse.urlsplit(candidate["base_url"]).hostname
+                or candidate is None or not model_verified or parts.scheme != "https"
+                or parts.hostname != urllib.parse.urlsplit(candidate["base_url"]).hostname
                 or port not in (None, 443) or parts.username or parts.password
                 or parts.query or parts.fragment
                 or item.get("free") is not True
@@ -133,7 +143,7 @@ def gateway_providers() -> list[dict[str, Any]]:
                 or not isinstance(test, dict) or test.get("keyless") is not True
                 or test.get("free") is not True or not _gateway_report_terms_verified(candidate, test)
                 or test.get("availability_verified") is not True):
-            raise RuntimeError("provider must match an exact catalogue free model and its generated live-verified report")
+            raise RuntimeError("provider must match a currently listed free model and its generated live-verified report")
         if item.get("verification_sources") != test.get("terms_sources_used"):
             raise RuntimeError("provider evidence sources do not match the live-verified discovery report")
         req_limit = item.get("daily_request_limit")
@@ -146,7 +156,10 @@ def gateway_providers() -> list[dict[str, Any]]:
                        "api_key_env": "", "daily_request_limit": req_limit,
                        "daily_token_limit": token_limit, "free": True, "terms_verified": True,
                        "availability_verified": True, "commercial_use_approved": True,
-                       "age_eligibility_confirmed": True})
+                       "age_eligibility_confirmed": True,
+                       "provider_quota": item.get("provider_quota"),
+                       "local_cap": {"requests_per_utc_day": req_limit,
+                                     "tokens_per_utc_day": token_limit}})
     return result
 
 
@@ -170,10 +183,13 @@ def db() -> sqlite3.Connection:
         provider TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
         tokens INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
         cooldown_until REAL NOT NULL DEFAULT 0, next_allowed_at REAL NOT NULL DEFAULT 0,
+        exhausted INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(provider, day))""")
     usage_columns = {row[1] for row in conn.execute("PRAGMA table_info(provider_usage)")}
     if "next_allowed_at" not in usage_columns:
         conn.execute("ALTER TABLE provider_usage ADD COLUMN next_allowed_at REAL NOT NULL DEFAULT 0")
+    if "exhausted" not in usage_columns:
+        conn.execute("ALTER TABLE provider_usage ADD COLUMN exhausted INTEGER NOT NULL DEFAULT 0")
     conn.execute("""CREATE TABLE IF NOT EXISTS discord_deliveries (
         task_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS daily_reports (
@@ -396,14 +412,14 @@ def _rate_limit_evidence_match(name: str, document: str) -> bool:
     normalized = document.lower().replace("\u00a0", " ").replace("\u200b", "")
     clauses = [re.sub(r"\s+", " ", part).strip() for part in re.split(r"[\n.;!?]+", normalized)]
     if name == "Kilo Code":
-        period = re.compile(r"(?:\bper\s+(?:hour|hr)\b|/\s*(?:hour|hr|h)\b|\bhourly\b|\b60\s+minutes?\b)")
-        ip = re.compile(r"(?:\b(?:per|by|each|every|for\s+each)\s+ips?\b|/\s*ips?\b|\bips?\s+address\b)")
-        count = re.compile(r"\b200\b")
-        for clause in clauses:
-            request_or_limit = re.search(r"\b(?:requests?|reqs?|calls?|limit(?:ed)?)\b", clause)
-            if count.search(clause) and period.search(clause) and ip.search(clause) and request_or_limit:
-                return True
-        return False
+        has_ip = bool(re.search(r"\bip(?:-based|\s+address(?:es)?)?\b", normalized))
+        has_shared = bool(re.search(r"\bshared?\b|\bshare(?:s|d)?\b", normalized))
+        has_dynamic = bool(re.search(
+            r"\bdynamic(?:ally)?\b|\bvari(?:es|able|ation)\b|\bmay\s+(?:change|vary)\b|"
+            r"\bchanges?\b|\badjust(?:ed|able|ment)?\b|\bfluctuat\w*\b|\bsubject\s+to\s+change\b",
+            normalized))
+        has_allowance = bool(re.search(r"\b(?:request\s+)?allowance\b|\brate\s*limits?\b|\brequest\s+limits?\b", normalized))
+        return has_ip and has_shared and has_dynamic and has_allowance
     if name == "OVHcloud AI Endpoints":
         period = re.compile(r"(?:\brpm\b|\b(?:requests?|reqs?)\s*(?:/\s*|per\s+)(?:minute|min)\b|\bper\s+(?:minute|min)\b)")
         ip = re.compile(r"\b(?:per|by)\s+ips?\b|/\s*ips?\b|\bips?\s+address\b")
@@ -418,9 +434,10 @@ def _free_usage_terms_match(candidate: dict[str, Any], document: str) -> tuple[b
     text = re.sub(r"\s+", " ", document.lower())
     if candidate["name"] == "Kilo Code":
         checks = {"free model routing": "free model" in text,
-                  "unauthenticated access": ("unauthenticated" in text or "without an api key" in text
-                                             or "no api key" in text),
-                  "published rate": _rate_limit_evidence_match(candidate["name"], document)}
+                  "anonymous access without credentials": ("unauthenticated" in text or "anonymous" in text
+                                                            or "without an api key" in text
+                                                            or "no api key" in text),
+                  "dynamic shared IP allowance": _rate_limit_evidence_match(candidate["name"], document)}
     elif candidate["name"] == "OVHcloud AI Endpoints":
         checks = {"free anonymous access": "free" in text and "anonymous" in text,
                   "no-key access": "no api key" in text or "without an api key" in text,
@@ -471,7 +488,7 @@ def record_manual_gateway_evidence(provider_name: str, source_url: str, quote: s
         raise RuntimeError("manual evidence quote must be between 40 and 4000 characters")
     matched, detail = _free_usage_terms_match(candidate, clean_quote)
     if not matched:
-        raise RuntimeError("manual quote does not establish free keyless access and published limits: " + detail)
+        raise RuntimeError("manual quote does not establish free keyless access and provider allowance: " + detail)
     record = {"provider": provider_name, "model": candidate["model"], "source_url": source_url,
               "quote": clean_quote, "reviewed_at": now(), "owner_confirmed_official_source": True,
               "verification_method": "manual-owner-review", "match_detail": detail}
@@ -562,10 +579,18 @@ def _probe_keyless_provider(candidate: dict[str, Any]) -> tuple[bool, str]:
                                                   "User-Agent":"SevenAgentWorkforce/0.1"}, method="POST")
         try:
             with OPENER.open(request, timeout=30) as response:
+                response_headers = getattr(response, "headers", {})
+                response_status = getattr(response, "status", 200)
                 raw = response.read(150001)
             if len(raw) > 150000:
                 raise ValueError("response exceeded safe size limit")
             value = json.loads(raw)
+            exhausted, reason = _provider_exhaustion_signal(
+                provider, payload=value, headers=response_headers, status=response_status)
+            if exhausted:
+                _record_provider(conn, provider["name"], day, failure=True, request=False)
+                _mark_provider_exhausted(conn, provider["name"], day)
+                return False, reason
             output = value["choices"][0]["message"]["content"]
             if not isinstance(output, str) or not output.strip():
                 raise ValueError("provider returned no text")
@@ -574,14 +599,53 @@ def _probe_keyless_provider(candidate: dict[str, Any]) -> tuple[bool, str]:
             tokens = int(tokens) if isinstance(tokens, (int,float)) else estimate + max_tokens
             _record_provider(conn, provider["name"], day, tokens=tokens-estimate-max_tokens, request=False)
             return True, "non-empty unauthenticated chat completion verified"
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError,
-                KeyError, TypeError, json.JSONDecodeError) as error:
+        except urllib.error.HTTPError as error:
+            exhausted, reason = _provider_exhaustion_signal(provider, error=error)
             _record_provider(conn, provider["name"], day, failure=True, request=False)
-            if isinstance(error, urllib.error.HTTPError):
-                return False, f"inference returned HTTP {error.code}"
+            if exhausted:
+                _mark_provider_exhausted(conn, provider["name"], day)
+                return False, reason
+            return False, f"inference returned HTTP {error.code}"
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError,
+                TypeError, json.JSONDecodeError) as error:
+            _record_provider(conn, provider["name"], day, failure=True, request=False)
             return False, "live inference failed: " + type(error).__name__
     finally:
         conn.close()
+
+
+def _discover_kilo_free_models(candidate: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """Use Kilo's live official model endpoint; never infer availability from the catalogue."""
+    url = candidate.get("model_list_url")
+    if not isinstance(url, str):
+        return [], "official model endpoint is not configured"
+    page = gateway_docs(url, allowed_hosts=_official_gateway_doc_hosts(candidate))
+    if page.startswith(("blocked:", "document unavailable", "document too large")):
+        return [], page
+    try:
+        document = json.loads(page)
+        payload = json.loads(document["text"])
+        rows = payload if isinstance(payload, list) else payload.get("data", payload.get("models", []))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return [], "official model endpoint returned invalid JSON"
+    if not isinstance(rows, list):
+        return [], "official model endpoint did not return a model list"
+    free_models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows[:2000]:
+        if not isinstance(row, dict) or not is_explicitly_free_kilo_model(row):
+            continue
+        model_id = row.get("id")
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        free_models.append({"id": model_id, "free": True, "listed": True})
+    # Prefer the official free auto-router; otherwise choose a deterministic
+    # explicitly-free ID so repeated discovery is predictable.
+    free_models.sort(key=lambda row: (row["id"] != "kilo-auto/free", row["id"]))
+    if not free_models:
+        return [], "official model endpoint contained no explicitly free models"
+    return free_models, f"{len(free_models)} explicitly free models currently listed"
 
 
 def discover_gateway(*, probe: bool = False) -> dict[str, Any]:
@@ -653,6 +717,18 @@ def discover_gateway(*, probe: bool = False) -> dict[str, Any]:
                                    else "usage-terms-unverified")
             candidate["verification_error"] = detail
             continue
+        if candidate["name"] == "Kilo Code":
+            free_models, model_detail = _discover_kilo_free_models(candidate)
+            candidate["model_list_verified"] = bool(free_models)
+            candidate["model_list_check"] = model_detail
+            candidate["available_free_models"] = free_models
+            if not free_models:
+                candidate["status"] = "official-free-model-list-unavailable"
+                candidate["availability_verified"] = False
+                candidate["verification_error"] = model_detail
+                continue
+            candidate["model"] = free_models[0]["id"]
+            candidate["selected_model"] = candidate["model"]
         if probe:
             if os.getenv("LLM_APPROVED_FOR_USE", "no").lower() != "yes":
                 candidate["status"] = "terms-verified-canary-not-authorized"
@@ -690,15 +766,25 @@ def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
         raise RuntimeError("live discovery must be run within the last 24 hours before approval")
     current_list = catalogue_candidates(ROOT)
     assert_evidence_is_current(current_list)
-    current_candidates = {(p["name"], p["base_url"], p["model"]): p
+    current_candidates = {(p["name"], p["base_url"]): p
                          for p in current_list if p.get("keyless") and p.get("free")}
     report_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-    eligible = [p for p in report.get("candidates", [])
-                if p.get("keyless") is True and p.get("free") is True
-                and p.get("availability_verified") is True
-                and (p.get("name"), p.get("base_url"), p.get("model")) in current_candidates
-                and _gateway_report_terms_verified(
-                    current_candidates[(p.get("name"), p.get("base_url"), p.get("model"))], p)]
+    eligible = []
+    for p in report.get("candidates", []):
+        candidate = current_candidates.get((p.get("name"), p.get("base_url")))
+        model_is_current = candidate is not None and p.get("model") == candidate.get("model")
+        if candidate is not None and candidate["name"] == "Kilo Code":
+            live_models = p.get("available_free_models", [])
+            selected = p.get("selected_model")
+            model_is_current = (p.get("model_list_verified") is True and selected == p.get("model")
+                                and is_explicitly_free_kilo_model({"id": selected})
+                                and any(isinstance(row, dict) and row.get("id") == selected
+                                        and row.get("free") is True and row.get("listed") is True
+                                        for row in live_models))
+        if (p.get("keyless") is True and p.get("free") is True
+                and p.get("availability_verified") is True and model_is_current
+                and _gateway_report_terms_verified(candidate, p)):
+            eligible.append(p)
     if not eligible:
         raise RuntimeError("no candidate passed current official free-access terms and real inference checks")
     configured = []
@@ -711,6 +797,9 @@ def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
                            "daily_token_limit": p["daily_token_limit"],
                            "source_url": p["free_source_url"], "owner_attested_at": now(),
                            "verification_sources": p.get("terms_sources_used", []),
+                           "provider_quota": p.get("provider_quota"),
+                           "local_cap": {"requests_per_utc_day": p["daily_request_limit"],
+                                         "tokens_per_utc_day": p["daily_token_limit"]},
                            "verification_report_sha256": report_hash})
     STATE.mkdir(parents=True, exist_ok=True)
     config_path = STATE / "gateway-providers.json"
@@ -746,11 +835,14 @@ def provider_status() -> list[dict[str, Any]]:
     try:
         result = []
         for provider in providers:
-            row = conn.execute("SELECT requests,tokens,failures,cooldown_until FROM provider_usage "
+            row = conn.execute("SELECT requests,tokens,failures,cooldown_until,exhausted FROM provider_usage "
                                "WHERE provider=? AND day=?", (provider["name"], day)).fetchone()
-            reqs, tokens, failed, cooldown = (int(row[0]), int(row[1]), int(row[2]), float(row[3])) if row else (0, 0, 0, 0)
+            reqs, tokens, failed, cooldown, exhausted = (
+                int(row[0]), int(row[1]), int(row[2]), float(row[3]), bool(row[4])) if row else (0, 0, 0, 0, False)
             if provider["api_key_env"] and not os.getenv(provider["api_key_env"]):
                 health = "credential-missing"
+            elif exhausted:
+                health = "provider-allowance-exhausted"
             elif cooldown > time.time():
                 health = "cooldown"
             elif reqs == 0:
@@ -768,12 +860,77 @@ def provider_status() -> list[dict[str, Any]]:
 
 
 def quota_available(conn: sqlite3.Connection, provider: dict[str, Any], day: str) -> tuple[bool, int]:
-    row = conn.execute("SELECT requests,tokens,cooldown_until FROM provider_usage WHERE provider=? AND day=?",
+    row = conn.execute("SELECT requests,tokens,cooldown_until,exhausted FROM provider_usage WHERE provider=? AND day=?",
                        (provider["name"], day)).fetchone()
-    requests, tokens, cooldown = (int(row[0]), int(row[1]), float(row[2])) if row else (0, 0, 0.0)
-    if requests >= provider["daily_request_limit"] or tokens >= provider["daily_token_limit"] or cooldown > time.time():
+    requests, tokens, cooldown, exhausted = (int(row[0]), int(row[1]), float(row[2]), bool(row[3])) if row else (0, 0, 0.0, False)
+    if exhausted or requests >= provider["daily_request_limit"] or tokens >= provider["daily_token_limit"] or cooldown > time.time():
         return False, 0
     return True, provider["daily_token_limit"] - tokens
+
+
+def _mark_provider_exhausted(conn: sqlite3.Connection, provider: str, day: str) -> None:
+    next_day = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(days=1)
+    conn.execute("""INSERT INTO provider_usage(provider,day,exhausted,cooldown_until)
+        VALUES(?,?,1,?) ON CONFLICT(provider,day) DO UPDATE SET
+        exhausted=1,cooldown_until=MAX(cooldown_until,excluded.cooldown_until)""",
+        (provider, day, next_day.timestamp()))
+    conn.commit()
+
+
+def _payload_error_code(payload: Any, *, in_error: bool = False) -> str | None:
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            key_name = key.lower()
+            if key_name == "code" and isinstance(value, str):
+                if "PROMOTION_MODEL_LIMIT_REACHED" in value:
+                    return "PROMOTION_MODEL_LIMIT_REACHED"
+            is_error_field = key_name in {"error", "errors"}
+            if is_error_field and isinstance(value, str) and "PROMOTION_MODEL_LIMIT_REACHED" in value:
+                return "PROMOTION_MODEL_LIMIT_REACHED"
+            found = _payload_error_code(value, in_error=in_error or is_error_field) \
+                if isinstance(value, (dict, list, str)) else None
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for value in payload:
+            found = _payload_error_code(value, in_error=in_error)
+            if found:
+                return found
+    elif in_error and isinstance(payload, str) and "PROMOTION_MODEL_LIMIT_REACHED" in payload:
+        return "PROMOTION_MODEL_LIMIT_REACHED"
+    return None
+
+
+def _provider_exhaustion_signal(provider: dict[str, Any], *, error: urllib.error.HTTPError | None = None,
+                                payload: Any = None, headers: Any = None,
+                                status: int | None = None) -> tuple[bool, str]:
+    if provider.get("name") != "Kilo Code":
+        return False, ""
+    response_headers = headers or (error.headers if error is not None else {})
+    should_retry = str(response_headers.get("x-should-retry", "")).strip().lower()
+    body = b""
+    if error is not None:
+        try:
+            body = error.read(65536)
+        except OSError:
+            body = b""
+        finally:
+            error.close()
+        if payload is None and body:
+            try:
+                payload = json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                payload = body.decode("utf-8", errors="replace")
+    code = _payload_error_code(payload)
+    if error is not None and isinstance(payload, str) and "PROMOTION_MODEL_LIMIT_REACHED" in payload:
+        code = "PROMOTION_MODEL_LIMIT_REACHED"
+    if error is not None and error.code == 429:
+        return True, "HTTP 429 indicates the shared provider allowance is exhausted"
+    if code == "PROMOTION_MODEL_LIMIT_REACHED":
+        return True, code
+    if should_retry == "false" and (error is not None or (status is not None and status >= 400)):
+        return True, "provider marked the response x-should-retry: false"
+    return False, ""
 
 
 def _record_provider(conn: sqlite3.Connection, provider: str, day: str, *, tokens: int = 0,
@@ -851,10 +1008,19 @@ def complete(messages: list[dict[str, str]]) -> str:
                                              data=payload, headers=headers, method="POST")
             try:
                 with OPENER.open(request, timeout=60) as response:
+                    response_headers = getattr(response, "headers", {})
+                    response_status = getattr(response, "status", 200)
                     response_data = response.read(150001)
                 if len(response_data) > 150000:
                     raise ValueError("response exceeded size limit")
                 parsed = json.loads(response_data)
+                exhausted, reason = _provider_exhaustion_signal(
+                    provider, payload=parsed, headers=response_headers, status=response_status)
+                if exhausted:
+                    _record_provider(conn, provider["name"], day, failure=True, request=False)
+                    _mark_provider_exhausted(conn, provider["name"], day)
+                    failures.append(provider["name"] + ": " + reason)
+                    continue
                 output = parsed["choices"][0]["message"]["content"]
                 if not isinstance(output, str) or not output.strip():
                     raise ValueError("provider returned no text")
@@ -869,8 +1035,16 @@ def complete(messages: list[dict[str, str]]) -> str:
                 reserved = estimated_prompt + max_tokens
                 _record_provider(conn, provider["name"], day, tokens=used_tokens - reserved, request=False)
                 return output
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError,
-                    KeyError, TypeError, json.JSONDecodeError):
+            except urllib.error.HTTPError as error:
+                exhausted, reason = _provider_exhaustion_signal(provider, error=error)
+                _record_provider(conn, provider["name"], day, failure=True, request=False)
+                if exhausted:
+                    _mark_provider_exhausted(conn, provider["name"], day)
+                    failures.append(provider["name"] + ": " + reason)
+                else:
+                    failures.append(provider["name"] + f": HTTP {error.code}")
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError,
+                    TypeError, json.JSONDecodeError):
                 # Count every attempted request, then cool down this provider before failover.
                 _record_provider(conn, provider["name"], day, failure=True, request=False)
                 failures.append(provider["name"] + ": request failed")

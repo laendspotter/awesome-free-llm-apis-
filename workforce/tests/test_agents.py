@@ -125,11 +125,12 @@ class WorkforceTests(unittest.TestCase):
     def test_rate_limit_extraction_accepts_documented_unit_forms(self):
         kilo = {"name": "Kilo Code"}
         ovh = {"name": "OVHcloud AI Endpoints"}
-        for rate in ("200 requests/hour/IP", "200 req/hr per IP address",
-                     "limit 200 calls in 60 minutes per IP", "200 requests per hour per IP"):
-            ok, detail = agents._free_usage_terms_match(
-                kilo, "Free models require no API key. " + rate)
-            self.assertTrue(ok, detail)
+        kilo_text = ("Free models are available anonymously with no API key. "
+                     "Free models share a dynamic IP-based request allowance that may vary.")
+        ok, detail = agents._free_usage_terms_match(kilo, kilo_text)
+        self.assertTrue(ok, detail)
+        self.assertFalse(agents._rate_limit_evidence_match(
+            "Kilo Code", "200 requests per hour per IP"))
         for rate in ("2 RPM per IP per model", "2 requests per minute, per IP and per model",
                      "2 req/min by IP on each model"):
             ok, detail = agents._free_usage_terms_match(
@@ -183,6 +184,61 @@ class WorkforceTests(unittest.TestCase):
                 rows = conn.execute("SELECT provider,requests,tokens,failures FROM provider_usage ORDER BY provider").fetchall()
                 self.assertEqual([tuple(r) for r in rows], [("first", 1, 733, 1), ("second", 1, 9, 0)])
                 conn.close()
+
+    def test_kilo_allowance_signals_exhaust_provider_until_next_utc_day(self):
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        response = json.dumps({"choices": [{"message": {"content": "ok"}}],
+                               "usage": {"total_tokens": 9}}).encode()
+        kilo = {"name": "Kilo Code", "base_url": "https://ai-gateway.kilo.ai/api/v1",
+                "model": "kilo-auto/free", "api_key_env": "", "daily_request_limit": 100,
+                "daily_token_limit": 20000}
+        backup = {"name": "backup", "base_url": "https://free.example/v1", "model": "m2",
+                  "api_key_env": "", "daily_request_limit": 3, "daily_token_limit": 1000}
+        from urllib.error import HTTPError
+        from email.message import Message
+        headers = Message()
+        headers["x-should-retry"] = "false"
+        limited = HTTPError("https://ai-gateway.kilo.ai/api/v1/chat/completions", 429,
+                            "limited", headers, io.BytesIO(
+                                b'{"error":{"code":"PROMOTION_MODEL_LIMIT_REACHED"}}'))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
+                    patch.object(agents, "config", return_value=[kilo, backup]), \
+                    patch.object(agents, "OPENER") as opener:
+                opener.open.side_effect = [limited, Response(response)]
+                self.assertEqual(agents.complete([{"role": "user", "content": "hello"}]), "ok")
+                self.assertEqual(opener.open.call_count, 2)
+                day = datetime.now(timezone.utc).date().isoformat()
+                conn = agents.db()
+                row = conn.execute("SELECT exhausted FROM provider_usage WHERE provider='Kilo Code' AND day=?",
+                                   (day,)).fetchone()
+                self.assertEqual(row[0], 1)
+                conn.close()
+
+                with patch.object(agents, "config", return_value=[kilo]):
+                    with self.assertRaisesRegex(RuntimeError, "no eligible free provider"):
+                        agents.complete([{"role": "user", "content": "do not retry"}])
+                self.assertEqual(opener.open.call_count, 2)
+
+    def test_kilo_no_retry_and_promotion_limit_signals_are_recognized(self):
+        from urllib.error import HTTPError
+        from email.message import Message
+        kilo = {"name": "Kilo Code"}
+        no_retry_headers = Message()
+        no_retry_headers["x-should-retry"] = "false"
+        no_retry = HTTPError("https://ai-gateway.kilo.ai/", 503, "rejected",
+                             no_retry_headers, io.BytesIO(b"{}"))
+        exhausted, reason = agents._provider_exhaustion_signal(kilo, error=no_retry)
+        self.assertTrue(exhausted)
+        self.assertIn("x-should-retry: false", reason)
+        exhausted, reason = agents._provider_exhaustion_signal(
+            kilo, payload={"error": {"code": "PROMOTION_MODEL_LIMIT_REACHED"}}, status=200)
+        self.assertTrue(exhausted)
+        self.assertEqual(reason, "PROMOTION_MODEL_LIMIT_REACHED")
+        self.assertFalse(agents._provider_exhaustion_signal(
+            kilo, headers=no_retry_headers, status=200)[0])
 
     def test_worker_command_poller_can_be_stopped(self):
         with patch.object(agents, "config"), patch.object(agents.time, "sleep", side_effect=KeyboardInterrupt), \
@@ -253,12 +309,31 @@ class WorkforceTests(unittest.TestCase):
                             and not x["availability_verified"] for x in candidates))
         self.assertTrue(all(x["free_source_url"].startswith("https://")
                             and x["rate_limit_source_url"].startswith("https://") for x in candidates))
+        kilo = next(x for x in candidates if x["name"] == "Kilo Code")
+        self.assertEqual(kilo["base_url"], "https://ai-gateway.kilo.ai/api/v1")
+        self.assertEqual(kilo["model_list_url"], "https://ai-gateway.kilo.ai/api/v1/models")
+        self.assertEqual(kilo["provider_quota"],
+                         {"kind": "dynamic-shared-ip", "published_numeric_limit": None})
+        self.assertEqual(kilo["source_date"], "2026-12-21")
+        ovh = next(x for x in candidates if x["name"] == "OVHcloud AI Endpoints")
+        self.assertEqual(ovh["source_date"], "2026-11-15")
+        self.assertTrue(agents.is_explicitly_free_kilo_model({"id": "openrouter/free"}))
+        self.assertFalse(agents.is_explicitly_free_kilo_model({"id": "paid/model"}))
+        self.assertFalse(agents.is_explicitly_free_kilo_model(
+            {"id": "listed:model:free", "pricing": {"prompt": "0.01"}}))
 
     def test_gateway_discovery_and_generated_config_require_owner_eligibility(self):
-        kilo = ("The gateway allows unauthenticated access for free models only, subject to rate "
-                "limiting (200 requests per hour per IP).")
+        kilo = ("The gateway allows unauthenticated access for free models only. "
+                "Free models share a dynamic IP-based request allowance that may vary.")
         ovh = ("Free anonymous tier (no API key, no signup): 2 requests per minute, per IP and per model.")
         def fake_docs(url, **kwargs):
+            if url.endswith("/models"):
+                rows = [
+                    {"id": "paid-model", "pricing": {"prompt": "0.01", "completion": "0.02"}},
+                    {"id": "vendor/available:free", "pricing": {"prompt": "0", "completion": "0"}},
+                    {"id": "kilo-auto/free"},
+                ]
+                return json.dumps({"url": url, "text": json.dumps({"data": rows})})
             value = kilo if "kilo.ai" in url else ovh
             return json.dumps({"url": url, "text": value})
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +344,14 @@ class WorkforceTests(unittest.TestCase):
                 self.assertEqual(len(report["candidates"]), 2)
                 self.assertTrue(all(x["terms_verified"] and x["availability_verified"]
                                     for x in report["candidates"]))
+                kilo_report = next(x for x in report["candidates"] if x["name"] == "Kilo Code")
+                self.assertEqual(kilo_report["model"], "kilo-auto/free")
+                self.assertEqual([x["id"] for x in kilo_report["available_free_models"]],
+                                 ["kilo-auto/free", "vendor/available:free"])
+                self.assertEqual(kilo_report["provider_quota"],
+                                 {"kind": "dynamic-shared-ip", "published_numeric_limit": None})
+                self.assertEqual(kilo_report["local_cap"],
+                                 {"requests_per_utc_day": 100, "tokens_per_utc_day": 20000})
                 self.assertTrue(all(x["commercial_use"] == "owner-review-required" for x in report["candidates"]))
                 with self.assertRaisesRegex(RuntimeError, "pass --confirm-eligibility"):
                     agents.approve_discovered_keyless_gateway(False)
@@ -280,7 +363,7 @@ class WorkforceTests(unittest.TestCase):
                 self.assertEqual([p["name"] for p in agents.config()], names)
                 configured[0]["model"] = "some-paid-model"
                 (Path(tmp) / "gateway-providers.json").write_text(json.dumps(configured))
-                with self.assertRaisesRegex(RuntimeError, "exact catalogue free model"):
+                with self.assertRaisesRegex(RuntimeError, "currently listed free model"):
                     agents.gateway_providers()
 
     def test_gateway_discovery_tries_alternative_official_sources(self):
@@ -289,11 +372,13 @@ class WorkforceTests(unittest.TestCase):
         second = "https://www.kilo.ai/docs/gateway/usage"
         candidate["evidence_sources"] = [{"url": first, "fact": "freeTier"},
                                          {"url": second, "fact": "rateLimit"}]
-        quote = ("Free models are available without an API key. The gateway is limited to "
-                 "200 requests per hour per IP.")
+        quote = ("Free models are available without an API key. Free models share a dynamic "
+                 "IP-based request allowance that may vary.")
         def fake_gateway_docs(url, **kwargs):
             if url == first:
                 return "document too large for safe 2 MiB gateway reader"
+            if url.endswith("/models"):
+                return json.dumps({"url": url, "text": json.dumps({"data": [{"id": "kilo-auto/free"}]})})
             return json.dumps({"url": url, "text": quote})
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), \
@@ -308,11 +393,15 @@ class WorkforceTests(unittest.TestCase):
                                  "document too large for safe 2 MiB gateway reader")
 
     def test_gateway_manual_evidence_can_recover_failed_fetch_without_auto_approval(self):
-        quote = ("Free models are available without an API key. The gateway is limited to "
-                 "200 requests per hour per IP.")
+        quote = ("Free models are available anonymously without an API key. Free models share a "
+                 "dynamic IP-based request allowance that may vary.")
+        def fake_gateway_docs(url, **kwargs):
+            if url.endswith("/models"):
+                return json.dumps({"url": url, "text": json.dumps({"data": [{"id": "kilo-auto/free"}]})})
+            return "document unavailable or blocked"
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), \
-                    patch.object(agents, "gateway_docs", return_value="document unavailable or blocked"), \
+                    patch.object(agents, "gateway_docs", side_effect=fake_gateway_docs), \
                     patch.object(agents, "_probe_keyless_provider", return_value=(True, "mock completion")) as probe, \
                     patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
                 with self.assertRaisesRegex(RuntimeError, "pass --confirm-official-source"):
@@ -351,7 +440,7 @@ class WorkforceTests(unittest.TestCase):
                     patch.object(agents, "gateway_docs", return_value="document unavailable or blocked") as docs, \
                     patch.object(agents, "_probe_keyless_provider") as probe:
                 report = agents.discover_gateway(probe=True)
-                self.assertEqual(docs.call_count, 2)
+                self.assertEqual(docs.call_count, 3)
                 probe.assert_not_called()
                 self.assertTrue(all(p["status"] == "official-source-unavailable"
                                     and p["terms_verified"] is False
@@ -365,8 +454,8 @@ class WorkforceTests(unittest.TestCase):
             def __exit__(self, *args): self.close()
         reply = json.dumps({"choices": [{"message": {"content": "OK"}}],
                             "usage": {"total_tokens": 7}}).encode()
-        provider = {"name": "OVHcloud AI Endpoints", "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
-                    "model": "gpt-oss-20b", "keyless": True, "free": True,
+        provider = {"name": "Kilo Code", "base_url": "https://ai-gateway.kilo.ai/api/v1",
+                    "model": "kilo-auto/free", "keyless": True, "free": True,
                     "daily_request_limit": 100, "daily_token_limit": 20000}
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
@@ -375,7 +464,9 @@ class WorkforceTests(unittest.TestCase):
                 self.assertEqual(agents._probe_keyless_provider(provider), (True, "non-empty unauthenticated chat completion verified"))
                 request = opener.open.call_args.args[0]
                 self.assertIsNone(request.get_header("Authorization"))
-                self.assertEqual(json.loads(request.data)["model"], "gpt-oss-20b")
+                self.assertEqual(request.full_url,
+                                 "https://ai-gateway.kilo.ai/api/v1/chat/completions")
+                self.assertEqual(json.loads(request.data)["model"], "kilo-auto/free")
                 conn = agents.db()
                 usage = conn.execute("SELECT requests,tokens,failures FROM provider_usage").fetchone()
                 self.assertEqual(tuple(usage), (1, 7, 0))

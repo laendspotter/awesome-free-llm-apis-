@@ -13,6 +13,29 @@ def _norm(value: str) -> str:
     return re.sub(r"\s+", " ", value.lower()).strip()
 
 
+def is_explicitly_free_kilo_model(model: dict[str, Any]) -> bool:
+    """Accept only Kilo IDs/metadata that affirmatively identifies a free model."""
+    model_id = model.get("id")
+    if not isinstance(model_id, str) or not model_id:
+        return False
+    explicit = (model_id in {"kilo-auto/free", "openrouter/free"}
+                or model_id.endswith(":free") or model.get("free") is True)
+    if not explicit:
+        return False
+    pricing = model.get("pricing")
+    if isinstance(pricing, dict):
+        for field in ("prompt", "completion", "input", "output"):
+            if field not in pricing:
+                continue
+            value = pricing[field]
+            try:
+                if float(value) != 0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    return True
+
+
 def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
     """Return keyless OpenAI-compatible candidates with cited, not assumed, evidence.
 
@@ -44,6 +67,8 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
         if provider.get("name") == "OVHcloud AI Endpoints":
             model = next((m for m in models if m.get("id") == "gpt-oss-20b"), None)
         elif provider.get("name") == "Kilo Code":
+            # This seed is replaced during every live discovery by the current
+            # model endpoint. It never suffices by itself for owner approval.
             model = next((m for m in models if m.get("id") == "kilo-auto/free"), None)
         else:
             model = next((m for m in models if "free" in _norm(str(m.get("id", "")))), None)
@@ -75,8 +100,16 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
         evidence = _norm(str(free.get("value", "")) + " " + str(free.get("quote", "")) + " "
                          + str(rate.get("value", "")) + " " + str(rate.get("quote", "")))
         key = provider["name"]
-        # Conservative locally enforced caps. These are intentionally lower
-        # than published RPM/hour, and are not represented as provider quotas.
+        model_list_url = provider.get("modelsEndpoint")
+        if not isinstance(model_list_url, str) and provider.get("name") == "Kilo Code":
+            model_list_url = base + "/models"
+        if model_list_url:
+            model_parts = urlsplit(model_list_url)
+            if (model_parts.scheme != "https" or model_parts.hostname != parsed.hostname
+                    or model_parts.username or model_parts.password or model_parts.query or model_parts.fragment):
+                continue
+        # These are conservative local ceilings, distinct from Kilo's dynamic
+        # provider-side shared IP allowance, whose numeric value is unpublished.
         result.append({
             "name": key,
             "base_url": base,
@@ -90,16 +123,22 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
             "commercial_use": "unverified",
             "daily_request_limit": 100,
             "daily_token_limit": 20000,
-            "source_date": data.get("lastUpdated"),
+            "provider_quota": ({"kind": "dynamic-shared-ip", "published_numeric_limit": None}
+                               if provider.get("name") == "Kilo Code"
+                               else {"kind": "published-provider-quota", "value": rate.get("value", "unknown")}),
+            "local_cap": {"requests_per_utc_day": 100, "tokens_per_utc_day": 20000},
+            "source_date": free.get("reviewedAt") or (rate or {}).get("reviewedAt") or data.get("lastUpdated"),
             "free_source_url": free["url"],
             "evidence_sources": evidence_sources,
             "free_source_value": free.get("value", ""),
             "free_source_quote": free.get("quote", ""),
             "rate_limit_source_url": (rate or {}).get("url"),
             "rate_limit_source_quote": (rate or {}).get("quote", ""),
-            "model_list_url": (listed or {}).get("url"),
+            "model_list_url": model_list_url or (listed or {}).get("url"),
             "evidence_mentions_free": "free" in evidence,
-            "evidence_mentions_rate": bool(re.search(r"\b\d+\s*(?:requests? per|req(?:uests?)?/|rpm|per hour)", evidence)),
+            "evidence_mentions_rate": ("dynamic" in evidence or "shared ip" in evidence
+                                        if provider.get("name") == "Kilo Code"
+                                        else bool(re.search(r"\b\d+\s*(?:requests? per|req(?:uests?)?/|rpm|per hour)", evidence))),
             "status": "candidate-unverified",
         })
     result.sort(key=lambda c: (not c["keyless"], c["name"]))

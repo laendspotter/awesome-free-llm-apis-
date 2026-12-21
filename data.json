@@ -527,65 +527,17 @@
       "country": "US",
       "flag": "🇺🇸",
       "url": "https://app.kilo.ai/profile",
-      "baseUrl": "https://api.kilo.ai/api/gateway",
-      "description": "Free models with no credit card and no API key required. `kilo-auto/free` auto-router dynamically routes to models in the free pool.",
+      "baseUrl": "https://ai-gateway.kilo.ai/api/v1",
+      "description": "Free models are available anonymously without an API key. The current model list is discovered from the official models endpoint. Free-model requests share a dynamic IP-based allowance; Kilo does not publish a fixed numerical quota.",
       "footnoteRef": 5,
       "models": [
         {
-          "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
-          "name": "nvidia/nemotron-3-ultra-550b-a55b:free",
-          "context": "1M",
-          "maxOutput": "65K",
-          "modality": "Text",
-          "rateLimit": "200 req/hr"
-        },
-        {
-          "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-          "name": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-          "context": "256K",
-          "maxOutput": "65K",
-          "modality": "Multimodal",
-          "rateLimit": "200 req/hr"
-        },
-        {
-          "id": "openrouter/free",
-          "name": "openrouter/free",
+          "id": "kilo-auto/free",
+          "name": "kilo-auto/free",
           "context": "Varies",
           "maxOutput": "Varies",
           "modality": "Text",
-          "rateLimit": "200 req/hr"
-        },
-        {
-          "id": "nvidia/nemotron-3.5-lightning:free",
-          "name": "nvidia/nemotron-3.5-lightning:free",
-          "context": "1M",
-          "maxOutput": "65K",
-          "modality": "Text",
-          "rateLimit": "200 req/hr"
-        },
-        {
-          "id": "kilo-auto/free",
-          "name": "kilo-auto/free",
-          "context": "256K",
-          "maxOutput": "32K",
-          "modality": "Text",
-          "rateLimit": "200 req/hr"
-        },
-        {
-          "id": "nvidia/nemotron-3.5-super-vl:free",
-          "name": "nvidia/nemotron-3.5-super-vl:free",
-          "context": "1M",
-          "maxOutput": "131K",
-          "modality": "Multimodal",
-          "rateLimit": "200 req/hr"
-        },
-        {
-          "id": "stealth/glyph-cluster",
-          "name": "stealth/glyph-cluster",
-          "context": "256K",
-          "maxOutput": "256K",
-          "modality": "Text (code)",
-          "rateLimit": "200 req/hr"
+          "rateLimit": "Dynamic shared IP-based allowance; no fixed numerical provider quota published"
         }
       ]
     },
@@ -949,7 +901,7 @@
     },
     {
       "id": 5,
-      "text": "Kilo Code's free pool changes frequently, and the /api/gateway/models catalog can lag what is actually served: probe results have confirmed models absent from the catalog still answering. Rows through liquid/lfm-2.5-2.6b:free answered a live request between 2026-08-19 and 2026-08-21; the rows after it were added on 2026-10-05, 2026-10-23 and 2026-10-25 from the catalog, where they are priced at $0, and have not been probed. Free models are reachable with no API key, at 200 requests per hour per IP ([authentication](https://kilo.ai/docs/gateway/authentication)). The kilo-auto/free router picks a model from the free pool, and Kilo's docs warn it \"may route your requests to providers that log prompts and outputs\". The NVIDIA free endpoints carry NVIDIA's own condition, quoted on Kilo's [models page](https://kilo.ai/docs/gateway/models-and-providers): \"Trial use only - do not submit personal or confidential data. Your use is logged for security purposes and to improve NVIDIA products and services.\""
+      "text": "Kilo's free model pool changes frequently; fetch the current list from the official [model endpoint](https://ai-gateway.kilo.ai/api/v1/models). Models are anonymously reachable without an API key ([authentication](https://kilo.ai/docs/gateway/authentication)). Free models share a dynamic allowance by IP, and Kilo does not publish a fixed numerical request quota ([free-model rate limits](https://kilo.ai/docs/gateway/usage-and-billing#free-model-rate-limits)). The workforce gateway applies separate local caps of 100 requests and 20,000 tokens per UTC day. Kilo's docs warn that the auto-router \"may route your requests to providers that log prompts and outputs\". NVIDIA free endpoints carry NVIDIA's own condition, quoted on Kilo's [models page](https://kilo.ai/docs/gateway/models-and-providers): \"Trial use only - do not submit personal or confidential data. Your use is logged for security purposes and to improve NVIDIA products and services.\""
     },
     {
       "id": 6,
