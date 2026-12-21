@@ -54,6 +54,88 @@ class WorkforceTests(unittest.TestCase):
             opener.open.assert_not_called()
             resolve.assert_not_called()
 
+    def test_gateway_reader_validates_each_redirect_and_allows_three(self):
+        class Response(io.BytesIO):
+            status = 200
+            def __init__(self):
+                super().__init__(b"<p>official final page</p>")
+                self.headers = Message()
+                self.headers["Content-Type"] = "text/html; charset=utf-8"
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        def redirect(source, target):
+            headers = Message()
+            headers["Location"] = target
+            return agents.urllib.error.HTTPError(source, 301, "Moved", headers, None)
+        start = "https://help.ovhcloud.com/start"
+        hops = ["https://www.ovhcloud.com/one", "https://ovhcloud.com/two",
+                "https://www.ovhcloud.com/final"]
+        with patch.object(agents.socket, "getaddrinfo",
+                          return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]) as resolve, \
+                patch.object(agents, "OPENER") as opener:
+            opener.open.side_effect = [redirect(start, hops[0]), redirect(hops[0], hops[1]),
+                                       redirect(hops[1], hops[2]), Response()]
+            page = json.loads(agents.gateway_docs(
+                start, allowed_hosts={"help.ovhcloud.com", "www.ovhcloud.com", "ovhcloud.com"}))
+            self.assertEqual(page["final_url"], hops[-1])
+            self.assertEqual(page["redirect_count"], 3)
+            self.assertEqual(opener.open.call_count, 4)
+            self.assertEqual([call.args[0] for call in resolve.call_args_list],
+                             ["help.ovhcloud.com", "www.ovhcloud.com", "ovhcloud.com", "www.ovhcloud.com"])
+
+    def test_gateway_reader_blocks_redirect_outside_official_hosts_and_fourth_hop(self):
+        def redirect(source, target):
+            headers = Message()
+            headers["Location"] = target
+            return agents.urllib.error.HTTPError(source, 301, "Moved", headers, None)
+        start = "https://help.ovhcloud.com/start"
+        with patch.object(agents.socket, "getaddrinfo",
+                          return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]) as resolve, \
+                patch.object(agents, "OPENER") as opener:
+            opener.open.side_effect = redirect(start, "https://unrelated.example/terms")
+            self.assertIn("blocked: this is not an allowed", agents.gateway_docs(start))
+            self.assertEqual(opener.open.call_count, 1)
+            self.assertEqual(resolve.call_count, 1)
+
+            resolve.reset_mock()
+            opener.reset_mock()
+            opener.open.side_effect = [redirect(start, "https://www.ovhcloud.com/one"),
+                                       redirect("https://www.ovhcloud.com/one", "https://ovhcloud.com/two"),
+                                       redirect("https://ovhcloud.com/two", "https://www.ovhcloud.com/three"),
+                                       redirect("https://www.ovhcloud.com/three", "https://ovhcloud.com/four")]
+            self.assertIn(f"more than {agents.GATEWAY_DOC_MAX_REDIRECTS}", agents.gateway_docs(start))
+            self.assertEqual(opener.open.call_count, 4)
+            self.assertEqual(resolve.call_count, 4)
+
+    def test_gateway_reader_rechecks_ip_address_after_redirect(self):
+        headers = Message()
+        headers["Location"] = "https://www.ovhcloud.com/terms"
+        redirect = agents.urllib.error.HTTPError(
+            "https://help.ovhcloud.com/start", 301, "Moved", headers, None)
+        with patch.object(agents.socket, "getaddrinfo", side_effect=[
+                [(2, 1, 6, "", ("8.8.8.8", 443))],
+                [(2, 1, 6, "", ("10.0.0.8", 443))]]) as resolve, \
+                patch.object(agents, "OPENER") as opener:
+            opener.open.side_effect = redirect
+            result = agents.gateway_docs("https://help.ovhcloud.com/start")
+            self.assertIn("non-public address", result)
+            self.assertEqual(resolve.call_count, 2)
+            opener.open.assert_called_once()
+
+    def test_rate_limit_extraction_accepts_documented_unit_forms(self):
+        kilo = {"name": "Kilo Code"}
+        ovh = {"name": "OVHcloud AI Endpoints"}
+        for rate in ("200 requests/hour/IP", "200 req/hr per IP address",
+                     "limit 200 calls in 60 minutes per IP", "200 requests per hour per IP"):
+            ok, detail = agents._free_usage_terms_match(
+                kilo, "Free models require no API key. " + rate)
+            self.assertTrue(ok, detail)
+        for rate in ("2 RPM per IP per model", "2 requests per minute, per IP and per model",
+                     "2 req/min by IP on each model"):
+            ok, detail = agents._free_usage_terms_match(
+                ovh, "Free anonymous tier with no API key. " + rate)
+            self.assertTrue(ok, detail)
+
     def test_approval_is_required(self):
         with patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "no"}):
             with self.assertRaises(RuntimeError):
@@ -176,7 +258,7 @@ class WorkforceTests(unittest.TestCase):
         kilo = ("The gateway allows unauthenticated access for free models only, subject to rate "
                 "limiting (200 requests per hour per IP).")
         ovh = ("Free anonymous tier (no API key, no signup): 2 requests per minute, per IP and per model.")
-        def fake_docs(url):
+        def fake_docs(url, **kwargs):
             value = kilo if "kilo.ai" in url else ovh
             return json.dumps({"url": url, "text": value})
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,7 +291,7 @@ class WorkforceTests(unittest.TestCase):
                                          {"url": second, "fact": "rateLimit"}]
         quote = ("Free models are available without an API key. The gateway is limited to "
                  "200 requests per hour per IP.")
-        def fake_gateway_docs(url):
+        def fake_gateway_docs(url, **kwargs):
             if url == first:
                 return "document too large for safe 2 MiB gateway reader"
             return json.dumps({"url": url, "text": quote})
