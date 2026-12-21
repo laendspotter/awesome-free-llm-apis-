@@ -83,12 +83,18 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
         if not rate:
             continue
         evidence_sources: list[dict[str, str]] = []
-        seen_urls: set[str] = set()
+        seen_sources: set[tuple[str, str]] = set()
         for source in [*free_rows, *rates]:
             source_url = source.get("url")
-            if isinstance(source_url, str) and source_url not in seen_urls:
-                seen_urls.add(source_url)
-                evidence_sources.append({"url": source_url, "fact": str(source.get("fact", ""))})
+            source_fact = str(source.get("fact", ""))
+            source_key = (source_url, source_fact) if isinstance(source_url, str) else None
+            if source_key is not None and source_key not in seen_sources:
+                seen_sources.add(source_key)
+                # Keep the excerpt with its fact record. Free access and rate
+                # limits can live on different pages, so neither record may
+                # borrow the other's citation during verification.
+                evidence_sources.append({"url": source_url, "fact": source_fact,
+                                         "quote": str(source.get("quote", ""))})
         listed = next((s for s in source_rows if s.get("provider") == provider.get("name")
                        and s.get("model") == model.get("id") and s.get("fact") == "listed"), None)
         base = str(provider.get("baseUrl", "")).rstrip("/")

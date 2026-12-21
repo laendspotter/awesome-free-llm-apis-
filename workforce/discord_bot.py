@@ -159,7 +159,10 @@ async def run_discord(poll_seconds: float = 5) -> None:
         rows = agents.task_rows(conn)
         conn.close()
         counts = {state: sum(t["state"] == state for t in rows) for state in ("queued", "running", "done", "failed")}
+        provider_ready = agents.gateway_runtime_available()
         await interaction.response.send_message("SQLite queue: " + ", ".join(f"{k} {v}" for k, v in counts.items())
+                                                + (" · provider ready" if provider_ready
+                                                   else " · waiting for provider; queued tasks are preserved")
                                                 + (" · STOPPED" if (agents.STATE / "STOP").exists() else ""), ephemeral=True)
 
     @tree.command(name="stop", description="Emergency stop new worker inference", guild=guild_ref)
@@ -174,7 +177,8 @@ async def run_discord(poll_seconds: float = 5) -> None:
         if await owner_denied(interaction):
             return
         (agents.STATE / "STOP").unlink(missing_ok=True)
-        await interaction.response.send_message("Worker resumed; queued work will run.", ephemeral=True)
+        await interaction.response.send_message(
+            "Worker resumed; queued work will run when an approved provider is available.", ephemeral=True)
 
     @tree.command(name="approvals", description="Review pending owner approvals", guild=guild_ref)
     async def approvals_command(interaction: discord.Interaction) -> None:

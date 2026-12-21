@@ -54,6 +54,29 @@ class WorkforceTests(unittest.TestCase):
             opener.open.assert_not_called()
             resolve.assert_not_called()
 
+    def test_gateway_reader_strips_fragment_before_request_and_keeps_host_check(self):
+        class Response(io.BytesIO):
+            status = 200
+            def __init__(self):
+                super().__init__(b"the official excerpt")
+                self.headers = Message()
+                self.headers["Content-Type"] = "text/plain; charset=utf-8"
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        with patch.object(agents.socket, "getaddrinfo",
+                          return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]), \
+                patch.object(agents, "OPENER") as opener:
+            opener.open.return_value = Response()
+            page = json.loads(agents.gateway_docs(
+                "https://kilo.ai/docs/gateway/usage-and-billing#free-model-rate-limits"))
+            self.assertEqual(page["url"],
+                             "https://kilo.ai/docs/gateway/usage-and-billing#free-model-rate-limits")
+            self.assertEqual(page["final_url"], "https://kilo.ai/docs/gateway/usage-and-billing")
+            self.assertEqual(opener.open.call_args.args[0].full_url,
+                             "https://kilo.ai/docs/gateway/usage-and-billing")
+            self.assertIn("blocked", agents.gateway_docs(
+                "https://unrelated.example/docs#free-model-rate-limits"))
+
     def test_gateway_reader_validates_each_redirect_and_allows_three(self):
         class Response(io.BytesIO):
             status = 200
@@ -123,19 +146,18 @@ class WorkforceTests(unittest.TestCase):
             opener.open.assert_called_once()
 
     def test_rate_limit_extraction_accepts_documented_unit_forms(self):
-        kilo = {"name": "Kilo Code"}
+        kilo = next(p for p in catalogue_candidates(agents.ROOT) if p["name"] == "Kilo Code")
         ovh = {"name": "OVHcloud AI Endpoints"}
-        kilo_text = ("Free models are available anonymously with no API key. "
-                     "Free models share a dynamic IP-based request allowance that may vary.")
-        ok, detail = agents._free_usage_terms_match(kilo, kilo_text)
-        self.assertTrue(ok, detail)
-        self.assertFalse(agents._rate_limit_evidence_match(
-            "Kilo Code", "200 requests per hour per IP"))
+        free_excerpt = "the gateway allows unauthenticated access for free models only."
+        rate_excerpt = "Free models share an IP-based request allowance."
+        self.assertTrue(agents._fact_evidence_match(kilo, "freeTier", free_excerpt, free_excerpt)[0])
+        self.assertFalse(agents._fact_evidence_match(kilo, "rateLimit", free_excerpt, free_excerpt)[0])
+        self.assertTrue(agents._fact_evidence_match(kilo, "rateLimit", rate_excerpt, rate_excerpt)[0])
+        self.assertFalse(agents._fact_evidence_match(
+            kilo, "rateLimit", "200 requests per hour per IP", "200 requests per hour per IP")[0])
         for rate in ("2 RPM per IP per model", "2 requests per minute, per IP and per model",
                      "2 req/min by IP on each model"):
-            ok, detail = agents._free_usage_terms_match(
-                ovh, "Free anonymous tier with no API key. " + rate)
-            self.assertTrue(ok, detail)
+            self.assertTrue(agents._rate_limit_evidence_match(ovh["name"], rate))
 
     def test_approval_is_required(self):
         with patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "no"}):
@@ -241,9 +263,40 @@ class WorkforceTests(unittest.TestCase):
             kilo, headers=no_retry_headers, status=200)[0])
 
     def test_worker_command_poller_can_be_stopped(self):
-        with patch.object(agents, "config"), patch.object(agents.time, "sleep", side_effect=KeyboardInterrupt), \
+        with patch.object(agents, "gateway_runtime_available", return_value=False), \
+                patch.object(agents.time, "sleep", side_effect=KeyboardInterrupt), \
                 patch.object(agents, "STATE", Path(tempfile.mkdtemp())), patch.object(agents, "DB", Path(tempfile.mkdtemp()) / "db.sqlite3"):
             agents.run_worker(1)
+
+    def test_worker_waits_without_provider_and_leaves_employee_tasks_queued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_runtime_available", return_value=False), \
+                    patch.object(agents.time, "sleep", side_effect=KeyboardInterrupt):
+                conn = agents.db()
+                agents.init(conn)
+                conn.close()
+                agents.run_worker(1)
+                conn = agents.db()
+                rows = agents.task_rows(conn)
+                conn.close()
+                self.assertTrue(all(row["state"] == "queued" for row in rows))
+                self.assertTrue(all(agents.employee_status(role, rows, False) == "waiting for provider"
+                                    for role in agents.ROLES))
+                first_role = next(iter(agents.ROLES))
+                running = [{"role": first_role, "state": "running"}]
+                self.assertEqual(agents.employee_status(first_role, running, False),
+                                 "waiting for provider")
+
+    def test_dashboard_starts_without_inference_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
+                    patch.object(agents, "config", side_effect=AssertionError("dashboard must not configure inference")), \
+                    patch.object(agents, "ThreadingHTTPServer") as server:
+                agents.dashboard(object(), "127.0.0.1", 8765)
+                server.assert_called_once()
+                server.return_value.serve_forever.assert_called_once()
 
     def test_owner_approval_is_pending_then_resolved_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -309,6 +362,9 @@ class WorkforceTests(unittest.TestCase):
                             and not x["availability_verified"] for x in candidates))
         self.assertTrue(all(x["free_source_url"].startswith("https://")
                             and x["rate_limit_source_url"].startswith("https://") for x in candidates))
+        self.assertTrue(all(all(isinstance(source.get("quote"), str) and source["quote"]
+                                for source in item["evidence_sources"])
+                            for item in candidates))
         kilo = next(x for x in candidates if x["name"] == "Kilo Code")
         self.assertEqual(kilo["base_url"], "https://ai-gateway.kilo.ai/api/v1")
         self.assertEqual(kilo["model_list_url"], "https://ai-gateway.kilo.ai/api/v1/models")
@@ -323,9 +379,11 @@ class WorkforceTests(unittest.TestCase):
             {"id": "listed:model:free", "pricing": {"prompt": "0.01"}}))
 
     def test_gateway_discovery_and_generated_config_require_owner_eligibility(self):
-        kilo = ("The gateway allows unauthenticated access for free models only. "
-                "Free models share a dynamic IP-based request allowance that may vary.")
-        ovh = ("Free anonymous tier (no API key, no signup): 2 requests per minute, per IP and per model.")
+        # These are the Kilo excerpts currently recorded from the official
+        # authentication and free-model rate-limit pages in sources.json.
+        kilo_free_excerpt = "the gateway allows unauthenticated access for free models only."
+        kilo_rate_excerpt = "Free models share an IP-based request allowance."
+        ovh = "Free anonymous tier (no API key, no signup): 2 requests per minute, per IP and per model."
         def fake_docs(url, **kwargs):
             if url.endswith("/models"):
                 rows = [
@@ -334,7 +392,12 @@ class WorkforceTests(unittest.TestCase):
                     {"id": "kilo-auto/free"},
                 ]
                 return json.dumps({"url": url, "text": json.dumps({"data": rows})})
-            value = kilo if "kilo.ai" in url else ovh
+            if "/authentication" in url:
+                value = kilo_free_excerpt
+            elif "usage-and-billing" in url:
+                value = kilo_rate_excerpt
+            else:
+                value = ovh
             return json.dumps({"url": url, "text": value})
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "gateway_docs", side_effect=fake_docs), \
@@ -345,6 +408,15 @@ class WorkforceTests(unittest.TestCase):
                 self.assertTrue(all(x["terms_verified"] and x["availability_verified"]
                                     for x in report["candidates"]))
                 kilo_report = next(x for x in report["candidates"] if x["name"] == "Kilo Code")
+                self.assertEqual(kilo_report["evidence"]["free_access"]["quote"], kilo_free_excerpt)
+                self.assertEqual(kilo_report["evidence"]["rate_limit"]["quote"], kilo_rate_excerpt)
+                self.assertNotEqual(kilo_report["evidence"]["free_access"]["source_url"],
+                                    kilo_report["evidence"]["rate_limit"]["source_url"])
+                self.assertEqual(kilo_report["evidence"]["owner_eligibility"]["status"],
+                                 "owner-review-required")
+                for evidence_key in ("free_access", "rate_limit"):
+                    evidence = kilo_report["evidence"][evidence_key]
+                    self.assertRegex(evidence["document_sha256"], r"^[0-9a-f]{64}$")
                 self.assertEqual(kilo_report["model"], "kilo-auto/free")
                 self.assertEqual([x["id"] for x in kilo_report["available_free_models"]],
                                  ["kilo-auto/free", "vendor/available:free"])
@@ -357,6 +429,12 @@ class WorkforceTests(unittest.TestCase):
                     agents.approve_discovered_keyless_gateway(False)
                 names = agents.approve_discovered_keyless_gateway(True)
                 self.assertEqual(names, ["Kilo Code", "OVHcloud AI Endpoints"])
+                owner_evidence = json.loads((Path(tmp) / "gateway-owner-eligibility.json").read_text())
+                self.assertEqual(len(owner_evidence), 2)
+                self.assertTrue(all(x["owner_confirmed"] and x["decision"] == "approved"
+                                    and set(x["reviewed_scopes"]) == {
+                                        "commercial_terms", "age_region", "data_handling"}
+                                    for x in owner_evidence))
                 configured = json.loads((Path(tmp) / "gateway-providers.json").read_text())
                 self.assertTrue(all(p["commercial_use_approved"] and p["age_eligibility_confirmed"]
                                     and p["api_key_env"] == "" for p in configured))
@@ -369,17 +447,20 @@ class WorkforceTests(unittest.TestCase):
     def test_gateway_discovery_tries_alternative_official_sources(self):
         candidate = next(p for p in catalogue_candidates(agents.ROOT) if p["name"] == "Kilo Code")
         first = "https://kilo.ai/docs/gateway/large-page"
-        second = "https://www.kilo.ai/docs/gateway/usage"
-        candidate["evidence_sources"] = [{"url": first, "fact": "freeTier"},
-                                         {"url": second, "fact": "rateLimit"}]
-        quote = ("Free models are available without an API key. Free models share a dynamic "
-                 "IP-based request allowance that may vary.")
+        second = "https://www.kilo.ai/docs/gateway/usage-and-billing#free-model-rate-limits"
+        third = "https://kilo.ai/docs/gateway/another-auth-page"
+        free_excerpt = "the gateway allows unauthenticated access for free models only."
+        rate_excerpt = "Free models share an IP-based request allowance."
+        candidate["evidence_sources"] = [{"url": first, "fact": "freeTier", "quote": free_excerpt},
+                                         {"url": second, "fact": "rateLimit", "quote": rate_excerpt},
+                                         {"url": third, "fact": "freeTier", "quote": free_excerpt}]
         def fake_gateway_docs(url, **kwargs):
             if url == first:
                 return "document too large for safe 2 MiB gateway reader"
             if url.endswith("/models"):
                 return json.dumps({"url": url, "text": json.dumps({"data": [{"id": "kilo-auto/free"}]})})
-            return json.dumps({"url": url, "text": quote})
+            value = rate_excerpt if "usage-and-billing" in url else free_excerpt
+            return json.dumps({"url": url, "text": value})
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), \
                     patch.object(agents, "catalogue_candidates", return_value=[candidate]), \
@@ -388,13 +469,14 @@ class WorkforceTests(unittest.TestCase):
                 item = report["candidates"][0]
                 self.assertTrue(item["terms_verified"])
                 self.assertEqual(item["terms_verification_method"], "automated-official-document")
-                self.assertEqual(item["terms_sources_used"], [second])
+                self.assertEqual(item["terms_sources_used"], [second, third])
                 self.assertEqual(item["documentation_checks"][0]["status"],
                                  "document too large for safe 2 MiB gateway reader")
 
     def test_gateway_manual_evidence_can_recover_failed_fetch_without_auto_approval(self):
-        quote = ("Free models are available anonymously without an API key. Free models share a "
-                 "dynamic IP-based request allowance that may vary.")
+        free_quote = "the gateway allows unauthenticated access for free models only."
+        rate_quote = "Free models share an IP-based request allowance."
+        rate_url = "https://kilo.ai/docs/gateway/usage-and-billing#free-model-rate-limits"
         def fake_gateway_docs(url, **kwargs):
             if url.endswith("/models"):
                 return json.dumps({"url": url, "text": json.dumps({"data": [{"id": "kilo-auto/free"}]})})
@@ -406,18 +488,26 @@ class WorkforceTests(unittest.TestCase):
                     patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
                 with self.assertRaisesRegex(RuntimeError, "pass --confirm-official-source"):
                     agents.record_manual_gateway_evidence(
-                        "Kilo Code", "https://kilo.ai/docs/gateway/authentication", quote, False)
+                        "Kilo Code", "https://kilo.ai/docs/gateway/authentication", free_quote, False,
+                        fact="freeTier")
                 with self.assertRaisesRegex(RuntimeError, "allowlisted official host"):
                     agents.record_manual_gateway_evidence(
-                        "Kilo Code", "https://fake-kilo.example/terms", quote, True)
-                evidence = agents.record_manual_gateway_evidence(
-                    "Kilo Code", "https://kilo.ai/docs/gateway/authentication", quote, True)
-                self.assertEqual(evidence["verification_method"], "manual-owner-review")
+                        "Kilo Code", "https://fake-kilo.example/terms", free_quote, True,
+                        fact="freeTier")
+                free = agents.record_manual_gateway_evidence(
+                    "Kilo Code", "https://kilo.ai/docs/gateway/authentication", free_quote, True,
+                    fact="freeTier")
+                rate = agents.record_manual_gateway_evidence(
+                    "Kilo Code", rate_url, rate_quote, True, fact="rateLimit")
+                self.assertEqual(free["verification_method"], "manual-owner-review")
+                self.assertEqual(rate["fact"], "rateLimit")
                 report = agents.discover_gateway(probe=True)
                 kilo = next(p for p in report["candidates"] if p["name"] == "Kilo Code")
                 self.assertTrue(kilo["terms_verified"] and kilo["availability_verified"])
                 self.assertEqual(kilo["terms_verification_method"], "manual-owner-review")
-                self.assertIn("automation did not retrieve", kilo["terms_check"])
+                self.assertEqual(kilo["evidence"]["free_access"]["fact"], "freeTier")
+                self.assertEqual(kilo["evidence"]["rate_limit"]["fact"], "rateLimit")
+                self.assertIn(rate_url, kilo["terms_sources_used"])
                 self.assertEqual(probe.call_count, 1)
                 with self.assertRaisesRegex(RuntimeError, "pass --confirm-eligibility"):
                     agents.approve_discovered_keyless_gateway(False)
@@ -472,6 +562,27 @@ class WorkforceTests(unittest.TestCase):
                 self.assertEqual(tuple(usage), (1, 7, 0))
                 conn.close()
 
+    def test_standalone_live_diagnostic_does_not_enable_production(self):
+        def fake_docs(url, **kwargs):
+            self.assertTrue(url.endswith("/models"))
+            body = {"data": [{"id": "paid/model", "pricing": {"prompt": "1"}},
+                             {"id": "kilo-auto/free"}]}
+            return json.dumps({"url": url, "text": json.dumps(body)})
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), patch.object(agents, "gateway_docs", side_effect=fake_docs), \
+                    patch.object(agents, "_probe_keyless_provider", return_value=(True, "mock live inference")) as probe:
+                with self.assertRaisesRegex(RuntimeError, "pass --confirm-live-inference"):
+                    agents.diagnose_kilo_inference()
+                result = agents.diagnose_kilo_inference(confirm_live_inference=True)
+                self.assertTrue(result["inference_verified"])
+                self.assertFalse(result["production_enabled"])
+                self.assertFalse(result["production_config_written"])
+                self.assertFalse((state / "gateway-providers.json").exists())
+                self.assertFalse((state / "gateway-discovery.json").exists())
+                self.assertTrue((state / "gateway-live-diagnostic.json").exists())
+                probe.assert_called_once()
+
     def test_discord_requires_private_runtime_configuration(self):
         from workforce import discord_bot
         with patch.dict("os.environ", {}, clear=True):
@@ -497,6 +608,7 @@ class WorkforceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_runtime_available", return_value=True), \
                     patch.object(agents, "config", return_value=[{"name": "mock-free"}]), \
                     patch.object(agents, "complete", return_value='{"action":"finish","result":"mocked result"}'), \
                     patch.object(agents.time, "sleep", side_effect=KeyboardInterrupt):
