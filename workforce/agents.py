@@ -5,8 +5,9 @@ Python 3.11+ standard library only. Nothing here auto-executes on GitHub.
 from __future__ import annotations
 
 import argparse
-import json
+import hashlib
 import html
+import json
 import ipaddress
 import os
 import re
@@ -22,6 +23,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from .gateway_catalogue import assert_evidence_is_current, catalogue_candidates
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("WORKFORCE_HOME", str(Path(__file__).resolve().parent / ".state")))
@@ -56,43 +58,55 @@ ALLOWED_DOCS = {
     "existenzgruender.de", "www.existenzgruender.de",
     "elster.de", "www.elster.de", "bundesfinanzministerium.de",
     "www.bundesfinanzministerium.de", "ihk.de", "www.ihk.de",
+    "kilo.ai", "www.kilo.ai", "help.ovhcloud.com", "www.ovhcloud.com",
 }
 MAX_STEPS = 5
 MAX_DELEGATIONS = 2
 MAX_DEPTH = 2
 MAX_TASKS = 100
-_last_request = 0.0
 
 
 def gateway_providers() -> list[dict[str, Any]]:
-    """Load owner-selected OpenAI-compatible free providers from JSON env config.
+    """Load only generated profiles bound to a successful discovery report.
 
-    Limits are local hard caps, not provider-published limits. The owner must
-    confirm current provider terms before setting free=true and enabling work.
+    Limits are local hard caps, not provider-published limits. Exact model IDs
+    must match current keyless candidates from data.json + sources.json.
     """
-    raw = os.getenv("LLM_GATEWAY_PROVIDERS", "[]")
+    path = STATE / "gateway-providers.json"
+    if not path.exists():
+        return []
+    raw = path.read_text(encoding="utf-8")
     try:
         configs = json.loads(raw)
     except ValueError as error:
-        raise RuntimeError("LLM_GATEWAY_PROVIDERS must be valid JSON") from error
+        raise RuntimeError("generated gateway provider config is not valid JSON") from error
     if not isinstance(configs, list):
-        raise RuntimeError("LLM_GATEWAY_PROVIDERS must be a JSON array")
-    data = json.loads((ROOT / "data.json").read_text(encoding="utf-8"))
-    known_hosts = set()
-    for provider in data.get("providers", []):
-        url = provider.get("baseUrl", "")
-        try:
-            host = urllib.parse.urlsplit(url).hostname
-            if host:
-                known_hosts.add(host.lower())
-        except ValueError:
-            pass
+        raise RuntimeError("generated gateway provider config must be a JSON array")
+    candidates = catalogue_candidates(ROOT)
+    assert_evidence_is_current(candidates)
+    known = {(p["name"], p["base_url"], p["model"]): p for p in candidates
+             if p.get("keyless") is True and p.get("free") is True}
+    report_path = STATE / "gateway-discovery.json"
+    if not report_path.exists():
+        raise RuntimeError("generated gateway config has no matching discovery report; rerun discovery")
+    report_bytes = report_path.read_bytes()
+    report_hash = hashlib.sha256(report_bytes).hexdigest()
+    try:
+        report = json.loads(report_bytes)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise RuntimeError("gateway discovery report is invalid; rerun discovery") from error
+    if not isinstance(report, dict):
+        raise RuntimeError("gateway discovery report is invalid; rerun discovery")
+    tested = {(p.get("name"), p.get("base_url"), p.get("model")): p
+              for p in report.get("candidates", []) if isinstance(p, dict)}
     result = []
     names = set()
     for item in configs:
         if not isinstance(item, dict):
             raise RuntimeError("each gateway provider must be an object")
         name, base, model = (item.get(k) for k in ("name", "base_url", "model"))
+        candidate = known.get((name, base, model))
+        test = tested.get((name, base, model))
         try:
             parts = urllib.parse.urlsplit(str(base or ""))
             port = parts.port
@@ -100,24 +114,33 @@ def gateway_providers() -> list[dict[str, Any]]:
             raise RuntimeError("gateway provider URL is invalid") from error
         if (not isinstance(name, str) or not name or name in names
                 or not isinstance(model, str) or not model
-                or parts.scheme != "https" or parts.hostname not in known_hosts
+                or candidate is None or parts.scheme != "https" or parts.hostname != urllib.parse.urlsplit(candidate["base_url"]).hostname
                 or port not in (None, 443) or parts.username or parts.password
                 or parts.query or parts.fragment
-                or not item.get("free") is True
-                or not item.get("terms_verified") is True):
-            raise RuntimeError("gateway provider needs a unique name, HTTPS catalogue host, free=true and terms_verified=true")
+                or item.get("free") is not True
+                or item.get("terms_verified") is not True
+                or item.get("availability_verified") is not True
+                or item.get("commercial_use_approved") is not True
+                or item.get("age_eligibility_confirmed") is not True
+                or item.get("verification_report_sha256") != report_hash
+                or item.get("source_url") != candidate["free_source_url"]
+                or not isinstance(item.get("owner_attested_at"), str)
+                or report.get("probe_requested") is not True
+                or not isinstance(test, dict) or test.get("keyless") is not True
+                or test.get("free") is not True or test.get("terms_verified") is not True
+                or test.get("availability_verified") is not True):
+            raise RuntimeError("provider must match an exact catalogue free model and its generated live-verified report")
         req_limit = item.get("daily_request_limit")
         token_limit = item.get("daily_token_limit")
         if (not isinstance(req_limit, int) or isinstance(req_limit, bool) or req_limit < 1
                 or not isinstance(token_limit, int) or isinstance(token_limit, bool) or token_limit < 1):
             raise RuntimeError("each provider requires positive integer daily request/token limits")
-        key_env = item.get("api_key_env", "")
-        if not isinstance(key_env, str) or (key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env)):
-            raise RuntimeError("api_key_env must be an environment variable name")
         names.add(name)
         result.append({"name": name, "base_url": str(base).rstrip("/"), "model": model,
-                       "api_key_env": key_env, "daily_request_limit": req_limit,
-                       "daily_token_limit": token_limit})
+                       "api_key_env": "", "daily_request_limit": req_limit,
+                       "daily_token_limit": token_limit, "free": True, "terms_verified": True,
+                       "availability_verified": True, "commercial_use_approved": True,
+                       "age_eligibility_confirmed": True})
     return result
 
 
@@ -140,8 +163,11 @@ def db() -> sqlite3.Connection:
     conn.execute("""CREATE TABLE IF NOT EXISTS provider_usage (
         provider TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
         tokens INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
-        cooldown_until REAL NOT NULL DEFAULT 0,
+        cooldown_until REAL NOT NULL DEFAULT 0, next_allowed_at REAL NOT NULL DEFAULT 0,
         PRIMARY KEY(provider, day))""")
+    usage_columns = {row[1] for row in conn.execute("PRAGMA table_info(provider_usage)")}
+    if "next_allowed_at" not in usage_columns:
+        conn.execute("ALTER TABLE provider_usage ADD COLUMN next_allowed_at REAL NOT NULL DEFAULT 0")
     conn.execute("""CREATE TABLE IF NOT EXISTS discord_deliveries (
         task_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS daily_reports (
@@ -287,14 +313,179 @@ def docs(url: str) -> str:
         return "document unavailable or blocked"
 
 
+def _free_usage_terms_match(candidate: dict[str, Any], document: str) -> tuple[bool, str]:
+    text = re.sub(r"\s+", " ", document.lower())
+    if candidate["name"] == "Kilo Code":
+        checks = {"free model routing": "free model" in text,
+                  "unauthenticated access": "unauthenticated" in text or "without an api key" in text,
+                  "published rate": "200" in text and "per hour" in text and "ip" in text}
+    elif candidate["name"] == "OVHcloud AI Endpoints":
+        checks = {"free anonymous access": "free" in text and "anonymous" in text,
+                  "no-key access": "no api key" in text or "without an api key" in text,
+                  "published per-model rate": "2 requests per minute" in text
+                  and "per ip" in text and "per model" in text}
+    else:
+        return False, "no conservative usage-term verifier for this provider"
+    missing = [label for label, valid in checks.items() if not valid]
+    return not missing, ("official free-access and rate evidence matched" if not missing
+                         else "official page did not confirm: " + ", ".join(missing))
+
+
+def _probe_keyless_provider(candidate: dict[str, Any]) -> tuple[bool, str]:
+    """One actual, tiny, unauthenticated inference canary after source checks."""
+    if (STATE / "STOP").exists():
+        return False, "emergency stop is active"
+    provider = dict(candidate)
+    day = datetime.now(timezone.utc).date().isoformat()
+    estimate = 64
+    conn = db()
+    try:
+        max_tokens = _reserve_provider(conn, provider, day, estimate, max_completion=8)
+        if max_tokens is None:
+            return False, "local request/token cap blocks the canary"
+        _wait_for_provider_slot(conn, provider, day)
+        if (STATE / "STOP").exists():
+            return False, "emergency stop is active"
+        body = json.dumps({"model": provider["model"], "messages":[
+            {"role":"user","content":"Reply with exactly OK."}],
+            "max_tokens": max_tokens, "temperature": 0}).encode()
+        request = urllib.request.Request(provider["base_url"] + "/chat/completions", data=body,
+                                         headers={"Content-Type":"application/json",
+                                                  "User-Agent":"SevenAgentWorkforce/0.1"}, method="POST")
+        try:
+            with OPENER.open(request, timeout=30) as response:
+                raw = response.read(150001)
+            if len(raw) > 150000:
+                raise ValueError("response exceeded safe size limit")
+            value = json.loads(raw)
+            output = value["choices"][0]["message"]["content"]
+            if not isinstance(output, str) or not output.strip():
+                raise ValueError("provider returned no text")
+            usage = value.get("usage", {})
+            tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+            tokens = int(tokens) if isinstance(tokens, (int,float)) else estimate + max_tokens
+            _record_provider(conn, provider["name"], day, tokens=tokens-estimate-max_tokens, request=False)
+            return True, "non-empty unauthenticated chat completion verified"
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError,
+                KeyError, TypeError, json.JSONDecodeError) as error:
+            _record_provider(conn, provider["name"], day, failure=True, request=False)
+            if isinstance(error, urllib.error.HTTPError):
+                return False, f"inference returned HTTP {error.code}"
+            return False, "live inference failed: " + type(error).__name__
+    finally:
+        conn.close()
+
+
+def discover_gateway(*, probe: bool = False) -> dict[str, Any]:
+    """Refresh catalogue candidates, recheck official free-access evidence and optionally probe."""
+    candidates = catalogue_candidates(ROOT)
+    report: dict[str, Any] = {"catalogue": "data.json + sources.json", "checked_at": now(),
+                              "probe_requested": probe,
+                              "candidate_count": len(candidates), "candidates": candidates}
+    for candidate in candidates:
+        try:
+            assert_evidence_is_current([candidate])
+        except ValueError as error:
+            candidate["status"] = "stale-catalogue"
+            candidate["verification_error"] = str(error)
+            continue
+        page = docs(candidate["free_source_url"])
+        if page.startswith(("blocked:", "document unavailable", "document too large")):
+            candidate["status"] = "official-source-unavailable"
+            candidate["verification_error"] = page[:300]
+            continue
+        try:
+            document = json.loads(page)["text"]
+        except (ValueError, KeyError, TypeError):
+            candidate["status"] = "invalid-official-source-response"
+            continue
+        verified, detail = _free_usage_terms_match(candidate, document)
+        candidate["terms_verified"] = verified
+        candidate["terms_check"] = detail
+        candidate["commercial_use"] = "owner-review-required"
+        candidate["age_eligibility"] = "owner-review-required"
+        candidate["availability_verified"] = False
+        if not verified:
+            candidate["status"] = "usage-terms-unverified"
+            continue
+        if probe:
+            if os.getenv("LLM_APPROVED_FOR_USE", "no").lower() != "yes":
+                candidate["status"] = "terms-verified-canary-not-authorized"
+                candidate["availability_check"] = "set LLM_APPROVED_FOR_USE=yes to send one free canary"
+                continue
+            available, detail = _probe_keyless_provider(candidate)
+            candidate["availability_verified"] = available
+            candidate["availability_check"] = detail
+        candidate["status"] = ("verified-keyless-candidate" if candidate["availability_verified"]
+                               else "terms-verified-canary-not-run" if not probe
+                               else "inference-unavailable")
+    STATE.mkdir(parents=True, exist_ok=True)
+    path = STATE / "gateway-discovery.json"
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
+    """Persist only live-tested candidates after one owner terms/eligibility attestation."""
+    if not confirm_eligibility:
+        raise RuntimeError("review each provider's linked terms and age rules, then pass --confirm-eligibility")
+    path = STATE / "gateway-discovery.json"
+    if not path.exists():
+        raise RuntimeError("run `python -m workforce gateway discover --probe` first")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        checked = datetime.fromisoformat(report["checked_at"]).astimezone(timezone.utc)
+    except (ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("gateway discovery timestamp is invalid; rerun discovery") from error
+    current = datetime.now(timezone.utc)
+    if report.get("probe_requested") is not True or checked > current + timedelta(minutes=5) \
+            or (current - checked).total_seconds() > 86400:
+        raise RuntimeError("live discovery must be run within the last 24 hours before approval")
+    current_list = catalogue_candidates(ROOT)
+    assert_evidence_is_current(current_list)
+    current_candidates = {(p["name"], p["base_url"], p["model"]): p
+                         for p in current_list if p.get("keyless") and p.get("free")}
+    report_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    eligible = [p for p in report.get("candidates", [])
+                if p.get("keyless") is True and p.get("free") is True
+                and p.get("terms_verified") is True and p.get("availability_verified") is True
+                and (p.get("name"), p.get("base_url"), p.get("model")) in current_candidates]
+    if not eligible:
+        raise RuntimeError("no candidate passed current official free-access terms and real inference checks")
+    configured = []
+    for p in eligible:
+        configured.append({"name": p["name"], "base_url": p["base_url"], "model": p["model"],
+                           "api_key_env": "", "free": True, "terms_verified": True,
+                           "availability_verified": True, "commercial_use_approved": True,
+                           "age_eligibility_confirmed": True,
+                           "daily_request_limit": p["daily_request_limit"],
+                           "daily_token_limit": p["daily_token_limit"],
+                           "source_url": p["free_source_url"], "owner_attested_at": now(),
+                           "verification_report_sha256": report_hash})
+    STATE.mkdir(parents=True, exist_ok=True)
+    config_path = STATE / "gateway-providers.json"
+    config_path.write_text(json.dumps(configured, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return [p["name"] for p in configured]
+
+
 def config() -> list[dict[str, Any]]:
     if os.getenv("LLM_APPROVED_FOR_USE", "no").lower() != "yes":
         raise RuntimeError("model disabled; verify terms and eligibility, then set LLM_APPROVED_FOR_USE=yes")
     providers = gateway_providers()
     if not providers:
-        raise RuntimeError("configure at least one free, terms-verified LLM_GATEWAY_PROVIDERS entry")
-    if not any(not p["api_key_env"] or os.getenv(p["api_key_env"]) for p in providers):
-        raise RuntimeError("none of the configured providers has its required API key environment variable set")
+        path = STATE / "gateway-discovery.json"
+        reuse_report = False
+        if path.exists():
+            try:
+                cached = json.loads(path.read_text(encoding="utf-8"))
+                checked = datetime.fromisoformat(cached["checked_at"])
+                age = datetime.now(timezone.utc) - checked.astimezone(timezone.utc)
+                reuse_report = cached.get("probe_requested") is True and age.total_seconds() < 86400
+            except (OSError, ValueError, KeyError, TypeError):
+                reuse_report = False
+        if not reuse_report:
+            discover_gateway(probe=True)
+        raise RuntimeError("provider discovery ran; review gateway-discovery.json and run `python -m workforce gateway approve --confirm-eligibility` only after reviewing linked terms and age rules")
     return providers
 
 
@@ -347,15 +538,15 @@ def _record_provider(conn: sqlite3.Connection, provider: str, day: str, *, token
 
 
 def _reserve_provider(conn: sqlite3.Connection, provider: dict[str, Any], day: str,
-                      estimated_prompt: int) -> int | None:
+                      estimated_prompt: int, max_completion: int = 700) -> int | None:
     """Atomically reserve request and worst-case prompt/output tokens."""
     conn.execute("BEGIN IMMEDIATE")
     available, remaining = quota_available(conn, provider, day)
     if not available:
         conn.rollback()
         return None
-    max_tokens = min(700, remaining - estimated_prompt)
-    if max_tokens < 32:
+    max_tokens = min(max_completion, remaining - estimated_prompt)
+    if max_tokens < min(32, max_completion):
         conn.rollback()
         return None
     _record_provider(conn, provider["name"], day, request=True,
@@ -363,17 +554,26 @@ def _reserve_provider(conn: sqlite3.Connection, provider: dict[str, Any], day: s
     return max_tokens
 
 
+def _wait_for_provider_slot(conn: sqlite3.Connection, provider: dict[str, Any], day: str) -> None:
+    """Reserve a durable per-provider interval before sending, across processes."""
+    interval = max(35, int(os.getenv("LLM_MIN_INTERVAL_SECONDS", "35")))
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT next_allowed_at FROM provider_usage WHERE provider=? AND day=?",
+                       (provider["name"], day)).fetchone()
+    start = max(time.time(), float(row[0]) if row else 0.0)
+    conn.execute("UPDATE provider_usage SET next_allowed_at=? WHERE provider=? AND day=?",
+                 (start + interval, provider["name"], day))
+    conn.commit()
+    delay = start - time.time()
+    if delay > 0:
+        time.sleep(delay)
+
+
 def complete(messages: list[dict[str, str]]) -> str:
     """Bounded OpenAI-compatible free-only gateway with persistent quota accounting."""
-    global _last_request
     providers = config()
-    interval = max(35, int(os.getenv("LLM_MIN_INTERVAL_SECONDS", "35")))
-    gap = _last_request + interval - time.monotonic()
-    if _last_request and gap > 0:
-        time.sleep(gap)
     if (STATE / "STOP").exists():
         raise RuntimeError("stopped by user")
-    _last_request = time.monotonic()
     day = datetime.now(timezone.utc).date().isoformat()
     conn = db()
     failures: list[str] = []
@@ -390,6 +590,9 @@ def complete(messages: list[dict[str, str]]) -> str:
             max_tokens = _reserve_provider(conn, provider, day, estimated_prompt)
             if max_tokens is None:
                 continue
+            _wait_for_provider_slot(conn, provider, day)
+            if (STATE / "STOP").exists():
+                raise RuntimeError("stopped by user")
             payload = json.dumps({"model": provider["model"], "messages": messages,
                                   "max_tokens": max_tokens, "temperature": 0.2}).encode("utf-8")
             if token:
@@ -755,6 +958,13 @@ def main() -> int:
     sub.add_parser("status")
     sub.add_parser("results")
     sub.add_parser("providers")
+    gateway = sub.add_parser("gateway", help="discover/test free providers from the repository catalogue")
+    gateway_commands = gateway.add_subparsers(dest="gateway_command", required=True)
+    discovery = gateway_commands.add_parser("discover", help="recheck official access terms; --probe tests real inference")
+    discovery.add_argument("--probe", action="store_true")
+    gateway_approve = gateway_commands.add_parser("approve", help="generate local config from verified keyless providers")
+    gateway_approve.add_argument("--confirm-eligibility", action="store_true",
+                                 help="attest that you reviewed current terms, commercial restrictions and age/region eligibility")
     sub.add_parser("approvals")
     approve = sub.add_parser("approve")
     approve.add_argument("approval_id", type=int)
@@ -780,6 +990,21 @@ def main() -> int:
             print(json.dumps(provider_status(), ensure_ascii=False, indent=2))
         except RuntimeError as error:
             print("gateway not configured: " + str(error), file=sys.stderr)
+            conn.close()
+            return 2
+    elif args.command == "gateway":
+        try:
+            if args.gateway_command == "discover":
+                report = discover_gateway(probe=args.probe)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                if args.probe and not any(p.get("availability_verified") for p in report["candidates"]):
+                    conn.close()
+                    return 2
+            else:
+                names = approve_discovered_keyless_gateway(args.confirm_eligibility)
+                print("generated local free gateway configuration for: " + ", ".join(names))
+        except (RuntimeError, ValueError) as error:
+            print("gateway setup blocked: " + str(error), file=sys.stderr)
             conn.close()
             return 2
     elif args.command == "approvals":

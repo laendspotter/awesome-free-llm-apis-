@@ -1,0 +1,110 @@
+"""Conservative discovery from the repository's provider and source catalogues."""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from typing import Any
+
+
+def _norm(value: str) -> str:
+    return re.sub(r"\s+", " ", value.lower()).strip()
+
+
+def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
+    """Return keyless OpenAI-compatible candidates with cited, not assumed, evidence.
+
+    Candidate discovery does not approve routes. Kilo's and OVHcloud's free
+    access claims are still subject to live official-source and inference tests.
+    """
+    data = json.loads((root / "data.json").read_text(encoding="utf-8"))
+    sources = json.loads((root / "sources.json").read_text(encoding="utf-8"))
+    source_rows = sources.get("sources", [])
+    result: list[dict[str, Any]] = []
+    for provider in data.get("providers", []):
+        description = str(provider.get("description", ""))
+        desc = _norm(description)
+        compatible = ("openai-compatible" in desc or "openai sdk-compatible" in desc
+                      or provider.get("name") == "Kilo Code")
+        if not compatible:
+            continue
+        free_rows = [s for s in source_rows if s.get("provider") == provider.get("name")
+                     and s.get("fact") == "freeTier" and s.get("url")]
+        if not free_rows:
+            continue
+        free = free_rows[0]
+        free_text = _norm(str(free.get("value", "")) + " " + str(free.get("quote", "")))
+        keyless = ("no api key" in free_text or "no key" in free_text or "anonymous" in free_text
+                   or "unauthenticated" in free_text)
+        if not keyless:
+            continue
+        models = provider.get("models", [])
+        if provider.get("name") == "OVHcloud AI Endpoints":
+            model = next((m for m in models if m.get("id") == "gpt-oss-20b"), None)
+        elif provider.get("name") == "Kilo Code":
+            model = next((m for m in models if m.get("id") == "kilo-auto/free"), None)
+        else:
+            model = next((m for m in models if "free" in _norm(str(m.get("id", "")))), None)
+        if not model:
+            continue
+        rates = [s for s in source_rows if s.get("provider") == provider.get("name")
+                 and s.get("model") == model.get("id") and s.get("fact") == "rateLimit"]
+        if not rates:
+            rates = [s for s in source_rows if s.get("provider") == provider.get("name")
+                     and s.get("fact") == "rateLimit"]
+        rate = rates[0] if rates else None
+        if not rate:
+            continue
+        listed = next((s for s in source_rows if s.get("provider") == provider.get("name")
+                       and s.get("model") == model.get("id") and s.get("fact") == "listed"), None)
+        base = str(provider.get("baseUrl", "")).rstrip("/")
+        parsed = urlsplit(base)
+        free_url = urlsplit(str(free["url"]))
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment or free_url.scheme != "https" or not free_url.hostname):
+            continue
+        evidence = _norm(str(free.get("value", "")) + " " + str(free.get("quote", "")) + " "
+                         + str(rate.get("value", "")) + " " + str(rate.get("quote", "")))
+        key = provider["name"]
+        # Conservative locally enforced caps. These are intentionally lower
+        # than published RPM/hour, and are not represented as provider quotas.
+        result.append({
+            "name": key,
+            "base_url": base,
+            "provider_url": provider.get("url"),
+            "model": str(model["id"]),
+            "api_key_env": "",
+            "keyless": True,
+            "free": True,
+            "terms_verified": False,
+            "availability_verified": False,
+            "commercial_use": "unverified",
+            "daily_request_limit": 100,
+            "daily_token_limit": 20000,
+            "source_date": data.get("lastUpdated"),
+            "free_source_url": free["url"],
+            "free_source_value": free.get("value", ""),
+            "free_source_quote": free.get("quote", ""),
+            "rate_limit_source_url": (rate or {}).get("url"),
+            "rate_limit_source_quote": (rate or {}).get("quote", ""),
+            "model_list_url": (listed or {}).get("url"),
+            "evidence_mentions_free": "free" in evidence,
+            "evidence_mentions_rate": bool(re.search(r"\b\d+\s*(?:requests? per|req(?:uests?)?/|rpm|per hour)", evidence)),
+            "status": "candidate-unverified",
+        })
+    result.sort(key=lambda c: (not c["keyless"], c["name"]))
+    return result
+
+
+def assert_evidence_is_current(candidates: list[dict[str, Any]], max_age_days: int = 60) -> None:
+    today = datetime.now(timezone.utc).date()
+    for item in candidates:
+        try:
+            source_date = datetime.fromisoformat(str(item["source_date"])).date()
+        except (ValueError, KeyError) as error:
+            raise ValueError(f"{item.get('name', 'provider')}: catalogue date missing/invalid") from error
+        age = (today - source_date).days
+        if age < 0 or age > max_age_days:
+            raise ValueError(f"{item['name']}: catalogue evidence is {age} days old; refresh and review it")

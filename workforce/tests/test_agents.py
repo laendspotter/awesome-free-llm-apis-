@@ -3,9 +3,11 @@ import io
 import asyncio
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 from workforce import agents
+from workforce.gateway_catalogue import catalogue_candidates
 
 class WorkforceTests(unittest.TestCase):
     def test_seven_distinct_roles(self):
@@ -54,7 +56,7 @@ class WorkforceTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
-                    patch.object(agents, "config", return_value=providers), patch.object(agents, "_last_request", 0), \
+                    patch.object(agents, "config", return_value=providers), \
                     patch.object(agents, "OPENER") as opener:
                 from urllib.error import HTTPError
                 opener.open.side_effect = [HTTPError("https://api.groq.com", 429, "limited", {}, None), Response(response)]
@@ -100,7 +102,7 @@ class WorkforceTests(unittest.TestCase):
                     "api_key_env": "", "daily_request_limit": 1, "daily_token_limit": 1000}
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
-                    patch.object(agents, "config", return_value=[provider]), patch.object(agents, "_last_request", 0), \
+                    patch.object(agents, "config", return_value=[provider]), \
                     patch.object(agents, "OPENER") as opener:
                 conn = agents.db()
                 day = agents.datetime.now(agents.timezone.utc).date().isoformat()
@@ -109,6 +111,106 @@ class WorkforceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "no eligible free provider"):
                     agents.complete([{"role": "user", "content": "do not call"}])
                 opener.open.assert_not_called()
+
+    def test_gateway_rate_slot_is_durable_across_callers(self):
+        provider = {"name": "OVHcloud AI Endpoints"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"):
+                conn = agents.db()
+                day = datetime.now(timezone.utc).date().isoformat()
+                agents._record_provider(conn, provider["name"], day, request=True)
+                with patch.object(agents.time, "time", side_effect=[100, 100, 102, 102]), \
+                        patch.object(agents.time, "sleep") as sleep:
+                    agents._wait_for_provider_slot(conn, provider, day)
+                    agents._wait_for_provider_slot(conn, provider, day)
+                sleep.assert_called_once_with(33)
+                row = conn.execute("SELECT next_allowed_at FROM provider_usage WHERE provider=? AND day=?",
+                                   (provider["name"], day)).fetchone()
+                self.assertEqual(row[0], 170)
+                conn.close()
+
+    def test_catalogue_discovers_only_cited_keyless_candidates(self):
+        candidates = catalogue_candidates(agents.ROOT)
+        self.assertEqual([x["name"] for x in candidates], ["Kilo Code", "OVHcloud AI Endpoints"])
+        self.assertTrue(all(x["keyless"] and x["free"] and not x["terms_verified"]
+                            and not x["availability_verified"] for x in candidates))
+        self.assertTrue(all(x["free_source_url"].startswith("https://")
+                            and x["rate_limit_source_url"].startswith("https://") for x in candidates))
+
+    def test_gateway_discovery_and_generated_config_require_owner_eligibility(self):
+        kilo = ("The gateway allows unauthenticated access for free models only, subject to rate "
+                "limiting (200 requests per hour per IP).")
+        ovh = ("Free anonymous tier (no API key, no signup): 2 requests per minute, per IP and per model.")
+        def fake_docs(url):
+            value = kilo if "kilo.ai" in url else ovh
+            return json.dumps({"url": url, "text": value})
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "docs", side_effect=fake_docs), \
+                    patch.object(agents, "_probe_keyless_provider", return_value=(True, "mock completion")), \
+                    patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
+                report = agents.discover_gateway(probe=True)
+                self.assertEqual(len(report["candidates"]), 2)
+                self.assertTrue(all(x["terms_verified"] and x["availability_verified"]
+                                    for x in report["candidates"]))
+                self.assertTrue(all(x["commercial_use"] == "owner-review-required" for x in report["candidates"]))
+                with self.assertRaisesRegex(RuntimeError, "pass --confirm-eligibility"):
+                    agents.approve_discovered_keyless_gateway(False)
+                names = agents.approve_discovered_keyless_gateway(True)
+                self.assertEqual(names, ["Kilo Code", "OVHcloud AI Endpoints"])
+                configured = json.loads((Path(tmp) / "gateway-providers.json").read_text())
+                self.assertTrue(all(p["commercial_use_approved"] and p["age_eligibility_confirmed"]
+                                    and p["api_key_env"] == "" for p in configured))
+                self.assertEqual([p["name"] for p in agents.config()], names)
+                configured[0]["model"] = "some-paid-model"
+                (Path(tmp) / "gateway-providers.json").write_text(json.dumps(configured))
+                with self.assertRaisesRegex(RuntimeError, "exact catalogue free model"):
+                    agents.gateway_providers()
+
+    def test_gateway_approval_rejects_stale_live_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            report = {"checked_at": (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
+                      "probe_requested": True, "candidates": []}
+            (state / "gateway-discovery.json").write_text(json.dumps(report))
+            with patch.object(agents, "STATE", state):
+                with self.assertRaisesRegex(RuntimeError, "last 24 hours"):
+                    agents.approve_discovered_keyless_gateway(True)
+
+    def test_gateway_does_not_probe_when_official_source_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), \
+                    patch.object(agents, "docs", return_value="document unavailable or blocked") as docs, \
+                    patch.object(agents, "_probe_keyless_provider") as probe:
+                report = agents.discover_gateway(probe=True)
+                self.assertEqual(docs.call_count, 2)
+                probe.assert_not_called()
+                self.assertTrue(all(p["status"] == "official-source-unavailable"
+                                    and p["terms_verified"] is False
+                                    and p["availability_verified"] is False for p in report["candidates"]))
+                with self.assertRaisesRegex(RuntimeError, "no candidate passed"):
+                    agents.approve_discovered_keyless_gateway(True)
+
+    def test_keyless_probe_sends_no_auth_header_and_counts_usage(self):
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        reply = json.dumps({"choices": [{"message": {"content": "OK"}}],
+                            "usage": {"total_tokens": 7}}).encode()
+        provider = {"name": "OVHcloud AI Endpoints", "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+                    "model": "gpt-oss-20b", "keyless": True, "free": True,
+                    "daily_request_limit": 100, "daily_token_limit": 20000}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
+                    patch.object(agents, "OPENER") as opener:
+                opener.open.return_value = Response(reply)
+                self.assertEqual(agents._probe_keyless_provider(provider), (True, "non-empty unauthenticated chat completion verified"))
+                request = opener.open.call_args.args[0]
+                self.assertIsNone(request.get_header("Authorization"))
+                self.assertEqual(json.loads(request.data)["model"], "gpt-oss-20b")
+                conn = agents.db()
+                usage = conn.execute("SELECT requests,tokens,failures FROM provider_usage").fetchone()
+                self.assertEqual(tuple(usage), (1, 7, 0))
+                conn.close()
 
     def test_discord_requires_private_runtime_configuration(self):
         from workforce import discord_bot

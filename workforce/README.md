@@ -11,15 +11,15 @@ features:
 - shared provider-catalogue search against the fork's data.json
 - official-source research reader with a tight HTTPS host allowlist and no redirects
 - internal employee-to-employee delegation (max 2 per task, depth 2, 100-task lifetime cap)
-- free-only multi-provider OpenAI-compatible gateway with owner-set daily request/token caps, cooldown, persistent accounting and failover
+- catalogue-driven free-only OpenAI-compatible gateway with keyless-first discovery, live source/inference checks, persistent daily caps and failover
 - continuous local queue worker; interrupted tasks are requeued safely because employees have no external action executor
 - optional Discord slash-command bot with idempotent channels/roles, verified guild owner role assignment, task intake, worker results, emergency stop and daily Berlin report
 - pending owner-approval records for publish, customer contact, spending and contracts; approval is auditable and never performs an external action
 - local employee dashboard with live SQLite-backed status/activity, task creation and emergency stop/resume controls
 - CLI to start, inspect, pause or queue tasks
-- no package installation required (python 3.11 or newer)
+- Python 3.11+ standard library core; Discord support uses the free optional dependency in `workforce/requirements.txt`
 
-NOT implemented: Vercel dashboard synchronization, a cloud-hosted worker, live verified provider eligibility/quotas, Telegram, voice, open-ended browser access, code execution, autonomous publishing, autonomous software deployment, customer contact, contracts, spending or automatic income. Provider configuration caps are local safeguards and do not prove a provider's published quota. No approval executor exists. no external accounts or deployment credentials are configured by this local prototype.
+NOT implemented: Vercel dashboard synchronization, a cloud-hosted worker, automatic verification of commercial rights/age eligibility, Telegram, voice, open-ended browser access, code execution, autonomous publishing, autonomous software deployment, customer contact, contracts, spending or automatic income. Provider configuration caps are local safeguards and do not replace provider-published limits. No approval executor exists. no external accounts or deployment credentials are configured by this local prototype.
 
 ## first run — safe, no API calls
 
@@ -33,13 +33,16 @@ open http://127.0.0.1:8765/ to see the seven workers and queued tasks. the dashb
 
 ## enable real agent work
 
-the repository lists possible free models but DOES NOT verify commercial rights or your age/region eligibility. check the chosen model provider's official terms and quotas. do not paste secret keys into GitHub or chats.
+The gateway discovers keyless compatible providers from `data.json` only when `sources.json` has official free-access and rate evidence. Current catalogue candidates are Kilo Code (`kilo-auto/free`) and OVHcloud AI Endpoints (`gpt-oss-20b`). LLM7 is excluded because its free access and limits are no longer documented. Other keyed providers are not auto-selected.
 
-Set `LLM_APPROVED_FOR_USE=yes` and `LLM_GATEWAY_PROVIDERS` locally after verifying each provider's current terms, free eligibility and your region/age eligibility. `LLM_GATEWAY_PROVIDERS` is a JSON array, for example:
+Set `LLM_APPROVED_FOR_USE=yes` to permit free canary requests, then run:
 
-    [{"name":"groq-free","base_url":"https://api.groq.com/openai/v1","model":"openai/gpt-oss-20b","api_key_env":"GROQ_API_KEY","free":true,"terms_verified":true,"daily_request_limit":100,"daily_token_limit":100000}]
+    python -m workforce gateway discover --probe
+    python -m workforce gateway approve --confirm-eligibility
 
-The values above are an example only, not verified here. Caps must be set below the current provider limits. Only HTTPS hosts listed in the repository catalogue are accepted. API key values belong in the machine's secure environment, under the exact variable named by `api_key_env`; never in chat or tracked files. No paid fallback exists. A failover request is made only to another configured provider marked free and terms-verified.
+Discovery requires the catalogue evidence to be at most 60 days old, fetches the provider's cited official free-access/rate page, and can send one tiny `Reply with exactly OK` request per matching keyless provider. A provider enters the generated local config only if both checks pass. The report (`workforce/.state/gateway-discovery.json`) keeps official free-access/rate terms, live availability, commercial-use and age status separate. Review each linked provider policy and confirm commercial/age eligibility before the single approval command; it does not register API keys or approve failed/unverified candidates. The generated config (`workforce/.state/gateway-providers.json`) is bound to the exact model IDs and SHA-256 of that live-tested report. The runtime rejects manual provider JSON, paid model IDs and stale catalogue evidence.
+
+Each auto-discovered keyless provider receives local caps of 100 requests and 20,000 estimated tokens per UTC day. These caps are deliberately conservative local ceilings, not claims about provider quotas. Requests reserve worst-case prompt/output tokens before sending. A SQLite rate-slot lease enforces a minimum 35-second interval per provider across separate worker processes, respecting OVH's published 2 requests/minute/model. No paid fallback exists. If network access, source evidence, or canaries fail, no provider is approved and the worker remains stopped.
 
 For always-on local operation, start the worker from the repository root:
 
@@ -51,7 +54,7 @@ Single-run commands remain available:
     python -m workforce results
     python -m workforce run --max-tasks 7
 
-work is sequential; consecutive model requests are spaced at least 35 seconds by default. Per-provider request/token counters are stored in SQLite and reset on UTC day boundaries. Transport/HTTP failures cause a 5-minute local provider cooldown and failover. Provider-side quota consumption can differ from local accounting; configure conservative caps. No live provider request was verified as part of this setup.
+work is sequential; consecutive model requests are spaced at least 35 seconds by default. Per-provider request/token counters, including canaries, are stored in SQLite and reset on UTC day boundaries. Transport/HTTP failures cause a 5-minute local provider cooldown and failover only among generated/approved candidates. Provider-side token accounting can differ; local ceilings are conservative. No live provider request has been verified in this environment yet.
 
 ## Discord (optional)
 
