@@ -352,7 +352,47 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
     if host not in {"127.0.0.1", "localhost"}:
         raise ValueError("dashboard is local-only; use 127.0.0.1")
     class Handler(BaseHTTPRequestHandler):
+        def _json(self, status: int, value: dict[str, Any]) -> None:
+            body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _local_origin(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True  # CLI/local clients may omit Origin; the listener is loopback-only.
+            try:
+                parts = urllib.parse.urlsplit(origin)
+                return (parts.scheme in {"http", "https"}
+                        and parts.hostname in {"127.0.0.1", "localhost", "::1"}
+                        and parts.port in {None, port})
+            except ValueError:
+                return False
+
         def do_GET(self) -> None:
+            if self.path == "/api/state":
+                local = db()
+                try:
+                    rows = task_rows(local)
+                    activities = [dict(row) for row in local.execute(
+                        "SELECT task_id,kind,body,created FROM observations "
+                        "ORDER BY id DESC LIMIT 50")]
+                finally:
+                    local.close()
+                self._json(200, {"employees": [
+                    {"id": role, "name": role.title(),
+                     "status": ("working" if any(t["role"] == role and t["state"] == "running" for t in rows)
+                                else "queued" if any(t["role"] == role and t["state"] == "queued" for t in rows)
+                                else "idle"),
+                     "completed": sum(t["role"] == role and t["state"] == "done" for t in rows)}
+                    for role in ROLES], "tasks": rows, "activity": activities,
+                    "stopped": (STATE / "STOP").exists()})
+                return
             if self.path not in {"/", "/index.html"}:
                 self.send_error(404)
                 return
@@ -373,20 +413,22 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
                 + html.escape((t["result"] or "")[:1500]) + "</pre></td></tr>" for t in rows)
             page = (
                 "<!doctype html><html lang='en'><meta charset='utf-8'>"
-                "<meta http-equiv='refresh' content='20'>"
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                "<title>seven-agent workforce</title>"
-                "<style>body{background:#101622;color:#eee;font:16px system-ui;margin:2rem}"
-                "main{max-width:1300px;margin:auto}section{display:flex;gap:12px;flex-wrap:wrap}"
-                "article{background:#1d2737;padding:15px;border-radius:12px;flex:1 1 210px}"
-                "table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #444;"
-                "padding:9px;text-align:left;vertical-align:top}pre{white-space:pre-wrap;"
-                "word-break:break-word;max-width:400px}small{color:#aab}</style>"
-                "<main><h1>seven-agent workforce</h1><p>local read-only dashboard. "
-                "no requests to models are made by this page.</p><section>" + cards
-                + "</section><h2>task history</h2><table><tr><th>id</th><th>employee</th>"
-                "<th>status</th><th>task</th><th>report</th></tr>" + table
-                + "</table><small>refreshes every 20 seconds</small></main></html>")
+                "<title>workforce // hq</title>"
+                "<style>:root{color-scheme:dark;--bg:#101210;--card:#1b1e1b;--line:#303530;--green:#4f7442;--muted:#a2aaa0}"
+                "*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% 0,#20291e 0,transparent 42%),var(--bg);color:#edf0e9;font:15px/1.5 system-ui,sans-serif}"
+                "main{max-width:1240px;margin:auto;padding:34px 22px 60px}.top{display:flex;align-items:center;justify-content:space-between;gap:20px;border-bottom:1px solid var(--line);padding-bottom:22px}"
+                "h1{font-size:clamp(25px,4vw,36px);letter-spacing:-1.5px;margin:0}h1 span{color:#91ae84}p{color:var(--muted)}"
+                ".tag{border:1px solid #53634e;border-radius:30px;padding:5px 11px;color:#c0d0b8;font-size:12px}h2{font-size:18px;margin:32px 0 14px}"
+                ".people{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.person,.panel{background:linear-gradient(145deg,#202420,#181b18);border:1px solid var(--line);border-radius:14px;padding:15px}"
+                ".person h3{margin:0;font-size:15px}.muted{color:var(--muted);font-size:12px}.dot{display:inline-block;width:7px;height:7px;border-radius:9px;background:#737b70;margin-right:7px}.dot.working{background:#8cba76;box-shadow:0 0 8px #4f7442}"
+                ".grid{display:grid;grid-template-columns:minmax(260px,340px) 1fr;gap:14px}.form{display:flex;flex-direction:column;gap:10px}select,textarea,button{font:inherit;color:inherit;background:#121512;border:1px solid #383e37;border-radius:8px;padding:10px}textarea{min-height:96px;resize:vertical}button{background:var(--green);border-color:#68865b;font-weight:650;cursor:pointer}button:hover{filter:brightness(1.13)}button.stop{background:#38221f;border-color:#70453d}"
+                "table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid var(--line);padding:10px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-size:12px}pre{white-space:pre-wrap;word-break:break-word;max-width:440px;margin:0;color:#d4dacd}small{color:var(--muted)}@media(max-width:700px){.grid{grid-template-columns:1fr}.top{align-items:flex-start;flex-direction:column}table{font-size:13px}}"
+                "</style><main><header class='top'><div><h1>workforce <span>// hq</span></h1><p>local operations console · real queue and activity from SQLite</p></div><div><span class='tag' id='runstate'>connecting…</span> <button class='stop' id='toggle'>Emergency stop</button></div></header>"
+                "<h2>Employees</h2><section class='people' id='people'>" + cards + "</section>"
+                "<h2>Operations</h2><section class='grid'><div class='panel'><h3>Assign a task</h3><form class='form' id='newtask'><label for='role'>Employee</label><select id='role'>" + "".join("<option value='" + html.escape(role) + "'>" + html.escape(role.title()) + "</option>" for role in ROLES) + "</select><label for='instruction'>Task</label><textarea id='instruction' maxlength='1600' required placeholder='Describe a bounded task…'></textarea><button>Queue task</button><small id='message' aria-live='polite'></small></form></div><div class='panel'><h3>Task history</h3><table><thead><tr><th>ID</th><th>Employee</th><th>Status</th><th>Task / result</th></tr></thead><tbody id='tasks'>" + table + "</tbody></table></div></section>"
+                "<h2>Activity</h2><div class='panel' id='activity'><small>Loading real worker observations…</small></div></main>"
+                "<script>const esc=s=>String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));async function refresh(){try{const d=await(await fetch('/api/state',{cache:'no-store'})).json();document.getElementById('runstate').textContent=d.stopped?'paused · emergency stop':'local worker · idle until run';document.getElementById('toggle').textContent=d.stopped?'Resume':'Emergency stop';document.getElementById('toggle').classList.toggle('stop',!d.stopped);document.getElementById('people').innerHTML=d.employees.map(e=>`<article class=person><h3><i class='dot ${e.status}'></i>${esc(e.name)}</h3><span class=muted>${esc(e.status)} · ${e.completed} completed</span></article>`).join('');document.getElementById('tasks').innerHTML=d.tasks.map(t=>`<tr><td>#${t.id}</td><td>${esc(t.role)}</td><td>${esc(t.state)}</td><td>${esc(t.instruction)}<pre>${esc(t.result)}</pre></td></tr>`).join('');document.getElementById('activity').innerHTML=d.activity.length?d.activity.map(a=>`<p><small>${esc(a.created)} · task #${a.task_id} · ${esc(a.kind)}</small><br>${esc(a.body.slice(0,600))}</p>`).join(''):'<small>No worker activity recorded yet.</small>'}catch(e){document.getElementById('runstate').textContent='backend unavailable'}}document.getElementById('newtask').onsubmit=async e=>{e.preventDefault();const m=document.getElementById('message');try{const r=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:document.getElementById('role').value,instruction:document.getElementById('instruction').value})});const d=await r.json();if(!r.ok)throw Error(d.error);m.textContent=`Task #${d.id} queued`;document.getElementById('instruction').value='';refresh()}catch(x){m.textContent=x.message}};document.getElementById('toggle').onclick=async()=>{const paused=document.getElementById('runstate').textContent.startsWith('paused');await fetch('/api/'+(paused?'resume':'stop'),{method:'POST'});refresh()};refresh();setInterval(refresh,5000)</script></html>")
             body = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -396,6 +438,34 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if not self._local_origin():
+                self._json(403, {"error": "cross-origin request rejected"})
+                return
+            if self.path in {"/api/stop", "/api/resume"}:
+                (STATE / "STOP").touch() if self.path == "/api/stop" else (STATE / "STOP").unlink(missing_ok=True)
+                self._json(200, {"stopped": self.path == "/api/stop"})
+                return
+            if self.path != "/api/tasks":
+                self._json(404, {"error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 4096:
+                    raise ValueError("request body must be between 1 and 4096 bytes")
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("request must be a JSON object")
+                local = db()
+                try:
+                    task_id = enqueue(local, str(data.get("role", "")),
+                                      str(data.get("instruction", "")))
+                finally:
+                    local.close()
+                self._json(201, {"id": task_id, "state": "queued"})
+            except (ValueError, json.JSONDecodeError) as error:
+                self._json(400, {"error": str(error)[:200]})
     print(f"dashboard: http://{host}:{port}/ (local only; Ctrl+C to stop)")
     ThreadingHTTPServer((host, port), Handler).serve_forever()
 

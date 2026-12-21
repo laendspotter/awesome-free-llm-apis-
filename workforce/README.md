@@ -12,11 +12,11 @@ features:
 - official-source research reader with a tight HTTPS host allowlist and no redirects
 - internal employee-to-employee delegation (max 2 per task, depth 2, 100-task lifetime cap)
 - one openai-compatible cloud-model adapter with explicit approval gate
-- local read-only employee dashboard
+- local employee dashboard with live SQLite-backed status/activity, task creation and emergency stop/resume controls
 - CLI to start, inspect, pause or queue tasks
 - no package installation required (python 3.11 or newer)
 
-NOT implemented: unattended cloud hosting, discord, telegram, open-ended browser access, code execution, autonomous publishing, autonomous software deployment, customer communication, automatic income, or per-provider token billing checks. the llm can propose code but never runs it.
+NOT implemented: unattended cloud hosting, discord, telegram, virtual office, owner approval workflows, per-provider quota accounting/automatic failover, open-ended browser access, code execution, autonomous publishing, autonomous software deployment, customer communication, automatic income, scheduled daily reports, or per-provider token billing checks. the llm can propose code but never runs it. no external accounts or deployment credentials are configured by this local prototype.
 
 ## first run — safe, no API calls
 
@@ -26,7 +26,7 @@ run from repository root:
     python -m workforce status
     python -m workforce dashboard
 
-open http://127.0.0.1:8765/ to see the seven workers and queued tasks. the dashboard never calls an AI.
+open http://127.0.0.1:8765/ to see the seven workers and queued tasks. the dashboard never calls an AI. Task creation and stop/resume requests are accepted only by the loopback-bound server; cross-origin browser requests are rejected. The dashboard reflects persisted queue and observation data. An idle employee is not an online worker, and the dashboard does not start tasks automatically.
 
 ## enable real agent work
 
