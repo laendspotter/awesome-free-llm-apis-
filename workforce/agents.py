@@ -624,11 +624,93 @@ def _gateway_report_terms_verified(candidate: dict[str, Any], report: dict[str, 
     return True
 
 
-def _probe_keyless_provider(candidate: dict[str, Any]) -> tuple[bool, str]:
+def _sanitize_diagnostic_text(value: Any, limit: int = 4000) -> str:
+    text = "" if value is None else str(value)
+    text = "".join(char if char in "\n\t" or ord(char) >= 32 else " " for char in text)
+    text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*", "[REDACTED]", text)
+    text = re.sub(r"(?i)\b(?:sk|pk|api)[_-][A-Za-z0-9_-]{12,}\b", "[REDACTED]", text)
+    text = re.sub(
+        r"(?i)(api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|credential|"
+        r"client[_ -]?secret|authorization|password|secret)"
+        r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
+        r"\1\2[REDACTED]", text)
+    return text[:limit]
+
+
+def _response_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks = []
+        for item in content:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                chunks.append(item["text"])
+        return "".join(chunks)
+    return ""
+
+
+def _capture_probe_details(details: dict[str, Any] | None, *, status: int | None = None,
+                           headers: Any = None, raw: bytes = b"", payload: Any = None,
+                           error: BaseException | None = None) -> None:
+    if details is None:
+        return
+    if status is not None:
+        details["http_status"] = status
+    safe_headers: dict[str, str] = {}
+    for key in ("content-type", "retry-after", "x-should-retry", "x-request-id", "request-id"):
+        try:
+            value = headers.get(key) if headers is not None else None
+        except AttributeError:
+            value = None
+        if value is not None:
+            safe_headers[key] = _sanitize_diagnostic_text(value, 300)
+    details["response_headers"] = safe_headers
+    if raw:
+        details["response_excerpt"] = _sanitize_diagnostic_text(raw.decode("utf-8", errors="replace"))
+    if isinstance(payload, dict):
+        details["response_json_keys"] = sorted(str(key)[:100] for key in payload.keys())[:40]
+        choices = payload.get("choices")
+        if isinstance(choices, list):
+            details["choice_count"] = len(choices)
+            if choices and isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict):
+                details["message_keys"] = sorted(str(key)[:100]
+                                                  for key in choices[0]["message"].keys())[:40]
+    if error is not None:
+        message = getattr(error, "reason", None) or str(error)
+        details["exception_type"] = type(error).__name__
+        details["exception_message"] = _sanitize_diagnostic_text(message)
+
+
+def _model_specific_failure(status: int | None, raw: bytes, payload: Any = None) -> bool:
+    if status not in {200, 400, 404, 422}:
+        return False
+    if status == 200 and (not isinstance(payload, dict)
+                          or not any(str(key).lower() in {"error", "errors"} for key in payload)):
+        return False
+    body = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False) if payload is not None else ""
+    text = _sanitize_diagnostic_text(body + " " + raw.decode("utf-8", errors="replace"), 8000).lower()
+    if "model" not in text:
+        return False
+    return any(marker in text for marker in (
+        "model not found", "model_not_found", "unknown model", "unknown_model",
+        "model unavailable", "model_unavailable", "unsupported model", "unsupported_model",
+        "model is not supported", "does not support model", "no provider found for model",
+        "invalid model", "invalid_model"))
+
+
+def _probe_keyless_provider(candidate: dict[str, Any], *,
+                            diagnostics: dict[str, Any] | None = None) -> tuple[bool, str]:
     """One actual, tiny, unauthenticated inference canary after source checks."""
     if (STATE / "STOP").exists():
         return False, "emergency stop is active"
     provider = dict(candidate)
+    if diagnostics is not None:
+        diagnostics.update({"http_status": None, "response_headers": {}, "response_excerpt": None,
+                            "exception_type": None, "exception_message": None,
+                            "provider_exhausted": False, "model_specific_failure": False})
     day = datetime.now(timezone.utc).date().isoformat()
     estimate = 64
     conn = db()
@@ -641,7 +723,7 @@ def _probe_keyless_provider(candidate: dict[str, Any]) -> tuple[bool, str]:
             return False, "emergency stop is active"
         body = json.dumps({"model": provider["model"], "messages":[
             {"role":"user","content":"Reply with exactly OK."}],
-            "max_tokens": max_tokens, "temperature": 0}).encode()
+            "max_completion_tokens": max_tokens, "stream": False}).encode()
         request = urllib.request.Request(provider["base_url"] + "/chat/completions", data=body,
                                          headers={"Content-Type":"application/json",
                                                   "User-Agent":"SevenAgentWorkforce/0.1"}, method="POST")
@@ -650,34 +732,66 @@ def _probe_keyless_provider(candidate: dict[str, Any]) -> tuple[bool, str]:
                 response_headers = getattr(response, "headers", {})
                 response_status = getattr(response, "status", 200)
                 raw = response.read(150001)
+            _capture_probe_details(diagnostics, status=response_status, headers=response_headers, raw=raw)
             if len(raw) > 150000:
                 raise ValueError("response exceeded safe size limit")
             value = json.loads(raw)
+            _capture_probe_details(diagnostics, status=response_status, headers=response_headers,
+                                   raw=raw, payload=value)
             exhausted, reason = _provider_exhaustion_signal(
                 provider, payload=value, headers=response_headers, status=response_status)
             if exhausted:
                 _record_provider(conn, provider["name"], day, failure=True, request=False)
                 _mark_provider_exhausted(conn, provider["name"], day)
+                if diagnostics is not None:
+                    diagnostics["provider_exhausted"] = True
                 return False, reason
-            output = value["choices"][0]["message"]["content"]
-            if not isinstance(output, str) or not output.strip():
-                raise ValueError("provider returned no text")
+            output = _response_text(value["choices"][0]["message"])
+            if not output.strip():
+                raise ValueError("provider returned no supported text content")
             usage = value.get("usage", {})
             tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
             tokens = int(tokens) if isinstance(tokens, (int,float)) else estimate + max_tokens
             _record_provider(conn, provider["name"], day, tokens=tokens-estimate-max_tokens, request=False)
             return True, "non-empty unauthenticated chat completion verified"
         except urllib.error.HTTPError as error:
-            exhausted, reason = _provider_exhaustion_signal(provider, error=error)
-            _record_provider(conn, provider["name"], day, failure=True, request=False)
+            try:
+                raw = error.read(65536)
+            except OSError:
+                raw = b""
+            try:
+                error_payload: Any = json.loads(raw) if raw else None
+            except (ValueError, UnicodeDecodeError):
+                error_payload = raw.decode("utf-8", errors="replace") if raw else None
+            _capture_probe_details(diagnostics, status=error.code, headers=error.headers,
+                                   raw=raw, payload=error_payload, error=error)
+            exhausted, reason = _provider_exhaustion_signal(
+                provider, error=error, payload=error_payload, headers=error.headers, status=error.code)
+            model_specific = _model_specific_failure(error.code, raw, error_payload) and not exhausted
+            if diagnostics is not None:
+                diagnostics["provider_exhausted"] = exhausted
+                diagnostics["model_specific_failure"] = model_specific
+            _record_provider(conn, provider["name"], day, failure=True, request=False,
+                             cooldown_seconds=0 if model_specific else 300)
             if exhausted:
                 _mark_provider_exhausted(conn, provider["name"], day)
                 return False, reason
-            return False, f"inference returned HTTP {error.code}"
+            message = _sanitize_diagnostic_text(getattr(error, "reason", ""))
+            return False, f"inference returned HTTP {error.code}" + (f": {message}" if message else "")
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError,
                 TypeError, json.JSONDecodeError) as error:
-            _record_provider(conn, provider["name"], day, failure=True, request=False)
-            return False, "live inference failed: " + type(error).__name__
+            raw = locals().get("raw", b"")
+            status = locals().get("response_status")
+            payload = locals().get("value")
+            model_specific = _model_specific_failure(status, raw, payload)
+            _capture_probe_details(diagnostics, status=status, headers=locals().get("response_headers"),
+                                   raw=raw, payload=payload, error=error)
+            if diagnostics is not None:
+                diagnostics["model_specific_failure"] = model_specific
+            _record_provider(conn, provider["name"], day, failure=True, request=False,
+                             cooldown_seconds=0 if model_specific else 300)
+            message = _sanitize_diagnostic_text(error)
+            return False, f"live inference failed: {type(error).__name__}: {message}"
     finally:
         conn.close()
 
@@ -716,6 +830,16 @@ def _discover_kilo_free_models(candidate: dict[str, Any]) -> tuple[list[dict[str
     return free_models, f"{len(free_models)} explicitly free models currently listed"
 
 
+def _diagnostic_quota_available(candidate: dict[str, Any]) -> bool:
+    day = datetime.now(timezone.utc).date().isoformat()
+    conn = db()
+    try:
+        available, remaining = quota_available(conn, candidate, day)
+        return available and remaining >= 72  # 64 token request estimate + 8 completion tokens
+    finally:
+        conn.close()
+
+
 def diagnose_kilo_inference(*, model_id: str | None = None,
                             confirm_live_inference: bool = False) -> dict[str, Any]:
     """Test anonymous inference without writing production discovery or approval state."""
@@ -738,15 +862,40 @@ def diagnose_kilo_inference(*, model_id: str | None = None,
     if selected is None or not any(row["id"] == selected for row in free_models):
         result["status"] = "no-current-explicitly-free-model-selected"
     else:
-        candidate["model"] = selected
-        result["model"] = selected
-        if (STATE / "STOP").exists():
-            result["status"] = "emergency-stop-active"
-        else:
-            available, detail = _probe_keyless_provider(candidate)
-            result["inference_verified"] = available
+        ordered_models = [selected, *(row["id"] for row in free_models if row["id"] != selected)]
+        attempts: list[dict[str, Any]] = []
+        result["selected_model"] = selected
+        for index, current_model in enumerate(ordered_models):
+            if (STATE / "STOP").exists():
+                result["status"] = "emergency-stop-active"
+                break
+            if index and not _diagnostic_quota_available(candidate):
+                result["status"] = "model-specific-failure-local-quota-exhausted"
+                break
+            candidate["model"] = current_model
+            probe_details: dict[str, Any] = {}
+            available, detail = _probe_keyless_provider(candidate, diagnostics=probe_details)
+            attempt = {"model": current_model, "inference_verified": available,
+                       "availability_check": detail, **probe_details}
+            attempts.append(attempt)
+            if available:
+                result["model"] = current_model
+                result["inference_verified"] = True
+                result["availability_check"] = detail
+                result["status"] = "anonymous-inference-verified"
+                break
+            if probe_details.get("provider_exhausted") is True:
+                result["status"] = ("provider-allowance-exhausted"
+                                     if probe_details.get("http_status") == 429
+                                     or "PROMOTION_MODEL_LIMIT_REACHED" in detail
+                                     else "provider-request-not-retryable")
+                break
+            if probe_details.get("model_specific_failure") is not True:
+                result["status"] = "inference-unavailable"
+                break
             result["availability_check"] = detail
-            result["status"] = "anonymous-inference-verified" if available else "inference-unavailable"
+            result["status"] = "listed-models-unavailable"
+        result["model_attempts"] = attempts
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / "gateway-live-diagnostic.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1115,7 +1264,7 @@ def _provider_exhaustion_signal(provider: dict[str, Any], *, error: urllib.error
     code = _payload_error_code(payload)
     if error is not None and isinstance(payload, str) and "PROMOTION_MODEL_LIMIT_REACHED" in payload:
         code = "PROMOTION_MODEL_LIMIT_REACHED"
-    if error is not None and error.code == 429:
+    if (error is not None and error.code == 429) or status == 429:
         return True, "HTTP 429 indicates the shared provider allowance is exhausted"
     if code == "PROMOTION_MODEL_LIMIT_REACHED":
         return True, code
@@ -1125,13 +1274,14 @@ def _provider_exhaustion_signal(provider: dict[str, Any], *, error: urllib.error
 
 
 def _record_provider(conn: sqlite3.Connection, provider: str, day: str, *, tokens: int = 0,
-                     failure: bool = False, request: bool = True) -> None:
+                     failure: bool = False, request: bool = True,
+                     cooldown_seconds: int = 300) -> None:
     increment = 1 if request else 0
     conn.execute("""INSERT INTO provider_usage(provider,day,requests,tokens,failures,cooldown_until)
         VALUES(?,?,?,?,?,?) ON CONFLICT(provider,day) DO UPDATE SET
         requests=requests+excluded.requests,tokens=MAX(0,tokens+excluded.tokens),failures=failures+excluded.failures,
         cooldown_until=MAX(cooldown_until,excluded.cooldown_until)""",
-        (provider, day, increment, tokens, int(failure), time.time() + (300 if failure else 0)))
+        (provider, day, increment, tokens, int(failure), time.time() + (cooldown_seconds if failure else 0)))
     conn.commit()
 
 
@@ -1192,7 +1342,7 @@ def complete(messages: list[dict[str, str]]) -> str:
             if (STATE / "STOP").exists():
                 raise RuntimeError("stopped by user")
             payload = json.dumps({"model": provider["model"], "messages": messages,
-                                  "max_tokens": max_tokens, "temperature": 0.2}).encode("utf-8")
+                                  "max_completion_tokens": max_tokens, "stream": False}).encode("utf-8")
             if token:
                 headers["Authorization"] = "Bearer " + token
             request = urllib.request.Request(provider["base_url"] + "/chat/completions",
@@ -1212,9 +1362,9 @@ def complete(messages: list[dict[str, str]]) -> str:
                     _mark_provider_exhausted(conn, provider["name"], day)
                     failures.append(provider["name"] + ": " + reason)
                     continue
-                output = parsed["choices"][0]["message"]["content"]
-                if not isinstance(output, str) or not output.strip():
-                    raise ValueError("provider returned no text")
+                output = _response_text(parsed["choices"][0]["message"])
+                if not output.strip():
+                    raise ValueError("provider returned no supported text content")
                 usage = parsed.get("usage", {})
                 if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), (int, float)):
                     used_tokens = usage["total_tokens"]
@@ -1582,7 +1732,8 @@ def main() -> int:
     discovery.add_argument("--probe", action="store_true")
     diagnostic = gateway_commands.add_parser(
         "diagnose", help="test anonymous inference without production approval or config")
-    diagnostic.add_argument("--model", dest="model_id", help="currently listed explicit-free model ID")
+    diagnostic.add_argument("--model", "--model-id", dest="model_id",
+                            help="currently listed explicit-free model ID; model-specific failures try other listed free models")
     diagnostic.add_argument("--confirm-live-inference", action="store_true",
                              help="confirm one anonymous free-model inference request")
     gateway_approve = gateway_commands.add_parser("approve", help="generate local config from verified keyless providers")

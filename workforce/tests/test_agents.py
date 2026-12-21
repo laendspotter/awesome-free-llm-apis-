@@ -542,7 +542,7 @@ class WorkforceTests(unittest.TestCase):
         class Response(io.BytesIO):
             def __enter__(self): return self
             def __exit__(self, *args): self.close()
-        reply = json.dumps({"choices": [{"message": {"content": "OK"}}],
+        reply = json.dumps({"choices": [{"message": {"content": [{"type": "text", "text": "OK"}]}}],
                             "usage": {"total_tokens": 7}}).encode()
         provider = {"name": "Kilo Code", "base_url": "https://ai-gateway.kilo.ai/api/v1",
                     "model": "kilo-auto/free", "keyless": True, "free": True,
@@ -556,11 +556,157 @@ class WorkforceTests(unittest.TestCase):
                 self.assertIsNone(request.get_header("Authorization"))
                 self.assertEqual(request.full_url,
                                  "https://ai-gateway.kilo.ai/api/v1/chat/completions")
-                self.assertEqual(json.loads(request.data)["model"], "kilo-auto/free")
+                payload = json.loads(request.data)
+                self.assertEqual(payload["model"], "kilo-auto/free")
+                self.assertEqual(payload["max_completion_tokens"], 8)
+                self.assertFalse(payload["stream"])
+                self.assertNotIn("max_tokens", payload)
+                self.assertNotIn("temperature", payload)
                 conn = agents.db()
                 usage = conn.execute("SELECT requests,tokens,failures FROM provider_usage").fetchone()
                 self.assertEqual(tuple(usage), (1, 7, 0))
                 conn.close()
+
+    def test_keyless_probe_exposes_sanitized_http_diagnostics(self):
+        from urllib.error import HTTPError
+        provider = {"name": "Kilo Code", "base_url": "https://ai-gateway.kilo.ai/api/v1",
+                    "model": "bad/model:free", "daily_request_limit": 100,
+                    "daily_token_limit": 20000}
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        raw = (b'{"error":{"code":"model_not_found","message":"Model not found; '
+               b'Authorization: Bearer live-secret-123456789"}}')
+        error = HTTPError("https://ai-gateway.kilo.ai/api/v1/chat/completions", 404,
+                          "Not Found", headers, io.BytesIO(raw))
+        with tempfile.TemporaryDirectory() as tmp:
+            details = {}
+            with patch.object(agents, "STATE", Path(tmp)), \
+                    patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
+                    patch.object(agents, "OPENER") as opener:
+                opener.open.side_effect = error
+                ok, reason = agents._probe_keyless_provider(provider, diagnostics=details)
+                self.assertFalse(ok)
+                self.assertIn("HTTP 404", reason)
+                self.assertEqual(details["http_status"], 404)
+                self.assertEqual(details["exception_type"], "HTTPError")
+                self.assertEqual(details["exception_message"], "Not Found")
+                self.assertIn("model_not_found", details["response_excerpt"])
+                self.assertIn("[REDACTED]", details["response_excerpt"])
+                self.assertNotIn("live-secret-123456789", json.dumps(details))
+                self.assertTrue(details["model_specific_failure"])
+                self.assertFalse(details["provider_exhausted"])
+
+    def test_diagnostic_selects_model_and_falls_back_after_model_specific_failure(self):
+        models = ["kilo-auto/free", "nvidia/nemotron-3-ultra-550b-a55b:free",
+                  "nvidia/nemotron-3.5-lightning:free", "prime-intellect/intellect-4:free"]
+        def fake_docs(url, **kwargs):
+            body = {"data": [{"id": model} for model in models]}
+            return json.dumps({"url": url, "text": json.dumps(body)})
+        calls = []
+        def fake_probe(candidate, *, diagnostics=None):
+            calls.append(candidate["model"])
+            if candidate["model"] == models[0]:
+                diagnostics.update({"http_status": 404, "model_specific_failure": True,
+                                    "provider_exhausted": False,
+                                    "response_excerpt": '{"error":{"code":"model_not_found"}}'})
+                return False, "inference returned HTTP 404: model not found"
+            diagnostics.update({"http_status": 200, "model_specific_failure": False,
+                                "provider_exhausted": False, "response_excerpt": '{"choices":[...]}'})
+            return True, "non-empty unauthenticated chat completion verified"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), \
+                    patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_docs", side_effect=fake_docs), \
+                    patch.object(agents, "_probe_keyless_provider", side_effect=fake_probe):
+                result = agents.diagnose_kilo_inference(
+                    model_id=models[0], confirm_live_inference=True)
+                self.assertTrue(result["inference_verified"])
+                self.assertEqual(result["selected_model"], models[0])
+                self.assertIn(calls[1], models[1:])
+                self.assertEqual(result["model"], calls[1])
+                self.assertEqual(calls, [models[0], calls[1]])
+                self.assertEqual([x["model"] for x in result["model_attempts"]], calls)
+                self.assertTrue(result["model_attempts"][0]["model_specific_failure"])
+                self.assertFalse(result["production_enabled"])
+                self.assertFalse((state / "gateway-providers.json").exists())
+
+    def test_gateway_diagnostic_cli_accepts_model_id_alias(self):
+        model = "prime-intellect/intellect-4:free"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), \
+                    patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents.sys, "argv", ["workforce", "gateway", "diagnose",
+                                                       "--model-id", model,
+                                                       "--confirm-live-inference"]), \
+                    patch.object(agents, "diagnose_kilo_inference", return_value={
+                        "inference_verified": True, "model": model}) as diagnose, \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(agents.main(), 0)
+                diagnose.assert_called_once_with(model_id=model, confirm_live_inference=True)
+
+    def test_diagnostic_does_not_try_another_model_after_provider_429(self):
+        models = ["kilo-auto/free", "nvidia/nemotron-3.5-lightning:free"]
+        def fake_docs(url, **kwargs):
+            return json.dumps({"url": url, "text": json.dumps({"data": [{"id": x} for x in models]})})
+        calls = []
+        def limited_probe(candidate, *, diagnostics=None):
+            calls.append(candidate["model"])
+            diagnostics.update({"http_status": 429, "provider_exhausted": True,
+                                "model_specific_failure": False,
+                                "response_headers": {"x-should-retry": "false"},
+                                "response_excerpt": '{"error":"PROMOTION_MODEL_LIMIT_REACHED"}'})
+            return False, "HTTP 429; PROMOTION_MODEL_LIMIT_REACHED"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), \
+                    patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_docs", side_effect=fake_docs), \
+                    patch.object(agents, "_probe_keyless_provider", side_effect=limited_probe):
+                result = agents.diagnose_kilo_inference(confirm_live_inference=True)
+                self.assertEqual(result["status"], "provider-allowance-exhausted")
+                self.assertEqual(calls, [models[0]])
+                self.assertEqual(len(result["model_attempts"]), 1)
+
+    def test_diagnostic_obeys_no_retry_and_local_quota_before_model_fallback(self):
+        models = ["kilo-auto/free", "nvidia/nemotron-3.5-lightning:free"]
+        def fake_docs(url, **kwargs):
+            return json.dumps({"url": url, "text": json.dumps({"data": [{"id": x} for x in models]})})
+        for retry_status, expected_status in ((503, "provider-request-not-retryable"),):
+            with self.subTest(status=retry_status), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                calls = []
+                def no_retry_probe(candidate, *, diagnostics=None):
+                    calls.append(candidate["model"])
+                    diagnostics.update({"http_status": retry_status, "provider_exhausted": True,
+                                        "model_specific_failure": False,
+                                        "response_headers": {"x-should-retry": "false"}})
+                    return False, "provider marked the response x-should-retry: false"
+                with patch.object(agents, "STATE", state), \
+                        patch.object(agents, "DB", state / "db.sqlite3"), \
+                        patch.object(agents, "gateway_docs", side_effect=fake_docs), \
+                        patch.object(agents, "_probe_keyless_provider", side_effect=no_retry_probe):
+                    result = agents.diagnose_kilo_inference(confirm_live_inference=True)
+                    self.assertEqual(result["status"], expected_status)
+                    self.assertEqual(calls, [models[0]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            calls = []
+            def model_not_found(candidate, *, diagnostics=None):
+                calls.append(candidate["model"])
+                diagnostics.update({"http_status": 404, "provider_exhausted": False,
+                                    "model_specific_failure": True})
+                return False, "HTTP 404: model not found"
+            with patch.object(agents, "STATE", state), \
+                    patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_docs", side_effect=fake_docs), \
+                    patch.object(agents, "_probe_keyless_provider", side_effect=model_not_found), \
+                    patch.object(agents, "_diagnostic_quota_available", return_value=False):
+                result = agents.diagnose_kilo_inference(confirm_live_inference=True)
+                self.assertEqual(result["status"], "model-specific-failure-local-quota-exhausted")
+                self.assertEqual(calls, [models[0]])
 
     def test_standalone_live_diagnostic_does_not_enable_production(self):
         def fake_docs(url, **kwargs):
