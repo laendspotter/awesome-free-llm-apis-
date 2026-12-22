@@ -289,6 +289,144 @@ class WorkforceTests(unittest.TestCase):
                 self.assertEqual(agents.employee_status(first_role, running, False),
                                  "waiting for provider")
 
+    def test_provider_cooldown_reason_and_remaining_time_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"):
+                conn = agents.db()
+                day = datetime.now(timezone.utc).date().isoformat()
+                until = agents.time.time() + 85
+                reason = "HTTP 429 indicates the shared provider allowance is exhausted"
+                conn.execute("INSERT INTO provider_usage(provider,day,failures,cooldown_until,cooldown_reason) "
+                             "VALUES(?,?,?,?,?)", ("Kilo Code", day, 1, until, reason))
+                conn.commit()
+                status = agents._provider_availability(conn, {
+                    "name": "Kilo Code", "daily_request_limit": 100, "daily_token_limit": 20000,
+                    "api_key_env": ""}, day)
+                self.assertEqual(status["health"], "cooldown")
+                self.assertEqual(status["cooldown_reason"], reason)
+                self.assertGreaterEqual(status["remaining_seconds"], 84)
+                self.assertLessEqual(status["remaining_seconds"], 86)
+                conn.close()
+
+    def test_existing_usage_database_migrates_cooldown_reason_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            database = state / "db.sqlite3"
+            state.mkdir(parents=True, exist_ok=True)
+            legacy = agents.sqlite3.connect(database)
+            legacy.execute("CREATE TABLE provider_usage(provider TEXT NOT NULL,day TEXT NOT NULL,"
+                           "requests INTEGER NOT NULL DEFAULT 0,tokens INTEGER NOT NULL DEFAULT 0,"
+                           "failures INTEGER NOT NULL DEFAULT 0,cooldown_until REAL NOT NULL DEFAULT 0,"
+                           "next_allowed_at REAL NOT NULL DEFAULT 0,exhausted INTEGER NOT NULL DEFAULT 0,"
+                           "PRIMARY KEY(provider,day))")
+            legacy.commit()
+            legacy.close()
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", database):
+                conn = agents.db()
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(provider_usage)")}
+                self.assertIn("cooldown_reason", columns)
+                conn.close()
+
+    def test_worker_readiness_recovers_when_cooldown_expires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            provider = {"name": "Kilo Code", "model": "kilo-auto/free", "api_key_env": "",
+                        "daily_request_limit": 100, "daily_token_limit": 20000}
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_providers", return_value=[provider]), \
+                    patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
+                conn = agents.db()
+                day = datetime.now(timezone.utc).date().isoformat()
+                conn.execute("INSERT INTO provider_usage(provider,day,cooldown_until,cooldown_reason) "
+                             "VALUES(?,?,?,?)", ("Kilo Code", day, 1000, "temporary upstream outage"))
+                conn.commit()
+                conn.close()
+                with patch.object(agents.time, "time", return_value=950):
+                    self.assertFalse(agents.gateway_runtime_available())
+                with patch.object(agents.time, "time", return_value=1001):
+                    self.assertTrue(agents.gateway_runtime_available())
+
+    def test_gateway_cooldown_preserves_task_and_does_not_send_another_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            provider = {"name": "Kilo Code", "model": "kilo-auto/free",
+                        "base_url": "https://ai-gateway.kilo.ai/api/v1", "api_key_env": "",
+                        "daily_request_limit": 100, "daily_token_limit": 20000}
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "config", return_value=[provider]), patch.object(agents, "OPENER") as opener:
+                conn = agents.db()
+                day = datetime.now(timezone.utc).date().isoformat()
+                conn.execute("INSERT INTO provider_usage(provider,day,cooldown_until,cooldown_reason) "
+                             "VALUES(?,?,?,?)", ("Kilo Code", day, agents.time.time() + 60,
+                                                  "HTTP 429 indicates the shared provider allowance is exhausted"))
+                conn.commit()
+                with self.assertRaises(agents.ProviderUnavailable) as unavailable:
+                    agents.complete([{"role": "user", "content": "small test"}])
+                self.assertIn("shared provider allowance is exhausted", str(unavailable.exception))
+                self.assertGreater(unavailable.exception.retry_at, agents.time.time())
+                opener.open.assert_not_called()
+                conn.close()
+
+    def test_no_retry_response_sets_reasoned_cooldown_without_claiming_quota_exhaustion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            provider = {"name": "Kilo Code", "model": "kilo-auto/free",
+                        "base_url": "https://ai-gateway.kilo.ai/api/v1", "api_key_env": "",
+                        "daily_request_limit": 100, "daily_token_limit": 20000}
+            headers = Message()
+            headers["x-should-retry"] = "false"
+            response_error = agents.urllib.error.HTTPError(
+                "https://ai-gateway.kilo.ai/api/v1/chat/completions", 503, "service unavailable",
+                headers, io.BytesIO(b'{"error":"temporary upstream failure"}'))
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "config", return_value=[provider]), \
+                    patch.object(agents, "OPENER") as opener:
+                opener.open.side_effect = response_error
+                conn = agents.db()
+                with self.assertRaises(agents.ProviderUnavailable):
+                    agents.complete([{"role": "user", "content": "small test"}])
+                row = conn.execute("SELECT exhausted,cooldown_until,cooldown_reason FROM provider_usage "
+                                   "WHERE provider='Kilo Code'").fetchone()
+                self.assertEqual(row["exhausted"], 0)
+                self.assertIn("x-should-retry: false", row["cooldown_reason"])
+                self.assertIn("temporary upstream failure", row["cooldown_reason"])
+                self.assertGreater(row["cooldown_until"], agents.time.time() + 290)
+                opener.open.assert_called_once()
+                conn.close()
+
+    def test_temporary_gateway_unavailability_requeues_running_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(agents, "STATE", state), patch.object(agents, "DB", state / "db.sqlite3"), \
+                    patch.object(agents, "gateway_runtime_available", return_value=True), \
+                    patch.object(agents, "perform", side_effect=agents.ProviderUnavailable(
+                        "Kilo Code: HTTP 429; retry in 42s", agents.time.time() + 42)):
+                conn = agents.db()
+                task_id = agents.enqueue(conn, "researcher", "a test task")
+                result = agents.run_one(conn)
+                row = conn.execute("SELECT state,result FROM tasks WHERE id=?", (task_id,)).fetchone()
+                self.assertEqual(result, (task_id, "queued"))
+                self.assertEqual(row["state"], "queued")
+                self.assertIn("HTTP 429; retry in 42s", row["result"])
+                conn.close()
+
+    def test_retry_only_requeues_failed_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"):
+                conn = agents.db()
+                failed_id = agents.enqueue(conn, "researcher", "failed test")
+                queued_id = agents.enqueue(conn, "developer", "queued test")
+                conn.execute("UPDATE tasks SET state='failed',result='retry me' WHERE id=?", (failed_id,))
+                conn.commit()
+                self.assertTrue(agents.retry_task(conn, failed_id))
+                self.assertFalse(agents.retry_task(conn, failed_id))
+                self.assertFalse(agents.retry_task(conn, queued_id))
+                row = conn.execute("SELECT state,result FROM tasks WHERE id=?", (failed_id,)).fetchone()
+                self.assertEqual(row["state"], "queued")
+                self.assertIsNone(row["result"])
+                conn.close()
+
     def test_dashboard_starts_without_inference_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \

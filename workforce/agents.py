@@ -5,6 +5,7 @@ Python 3.11+ standard library only. Nothing here auto-executes on GitHub.
 from __future__ import annotations
 
 import argparse
+import email.utils
 import hashlib
 import html
 import json
@@ -70,6 +71,14 @@ MAX_STEPS = 5
 MAX_DELEGATIONS = 2
 MAX_DEPTH = 2
 MAX_TASKS = 100
+
+
+class ProviderUnavailable(RuntimeError):
+    """Transient or quota-based provider unavailability; caller should preserve work."""
+
+    def __init__(self, message: str, retry_at: float | None = None):
+        super().__init__(message)
+        self.retry_at = retry_at
 
 
 def gateway_providers() -> list[dict[str, Any]]:
@@ -220,6 +229,8 @@ def db() -> sqlite3.Connection:
         conn.execute("ALTER TABLE provider_usage ADD COLUMN next_allowed_at REAL NOT NULL DEFAULT 0")
     if "exhausted" not in usage_columns:
         conn.execute("ALTER TABLE provider_usage ADD COLUMN exhausted INTEGER NOT NULL DEFAULT 0")
+    if "cooldown_reason" not in usage_columns:
+        conn.execute("ALTER TABLE provider_usage ADD COLUMN cooldown_reason TEXT NOT NULL DEFAULT ''")
     conn.execute("""CREATE TABLE IF NOT EXISTS discord_deliveries (
         task_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS daily_reports (
@@ -256,6 +267,11 @@ def request_approval(conn: sqlite3.Connection, task_id: int, kind: str, details:
     allowed = {"publish", "customer_contact", "spending", "contract"}
     if kind not in allowed or not details.strip() or len(details) > 1600:
         raise ValueError("approval kind/details invalid")
+    pending = conn.execute("SELECT id FROM approvals WHERE task_id=? AND kind=? AND details=? "
+                           "AND status='pending' ORDER BY id LIMIT 1",
+                           (task_id, kind, details.strip())).fetchone()
+    if pending:
+        return int(pending[0])
     cur = conn.execute("INSERT INTO approvals(task_id,kind,details,requested) VALUES(?,?,?,?)",
                        (task_id, kind, details.strip(), now()))
     conn.commit()
@@ -1161,7 +1177,16 @@ def gateway_runtime_available() -> bool:
     if os.getenv("LLM_APPROVED_FOR_USE", "no").lower() != "yes":
         return False
     try:
-        return bool(gateway_providers())
+        providers = gateway_providers()
+        if not providers:
+            return False
+        day = datetime.now(timezone.utc).date().isoformat()
+        conn = db()
+        try:
+            return any(_provider_availability(conn, provider, day)["available"]
+                       for provider in providers)
+        finally:
+            conn.close()
     except (RuntimeError, ValueError, OSError):
         return False
 
@@ -1183,45 +1208,81 @@ def provider_status() -> list[dict[str, Any]]:
     try:
         result = []
         for provider in providers:
-            row = conn.execute("SELECT requests,tokens,failures,cooldown_until,exhausted FROM provider_usage "
-                               "WHERE provider=? AND day=?", (provider["name"], day)).fetchone()
-            reqs, tokens, failed, cooldown, exhausted = (
-                int(row[0]), int(row[1]), int(row[2]), float(row[3]), bool(row[4])) if row else (0, 0, 0, 0, False)
-            if provider["api_key_env"] and not os.getenv(provider["api_key_env"]):
-                health = "credential-missing"
-            elif exhausted:
-                health = "provider-allowance-exhausted"
-            elif cooldown > time.time():
-                health = "cooldown"
-            elif reqs == 0:
-                health = "untested"
-            elif reqs == failed:
-                health = "failed"
-            else:
-                health = "healthy"
-            result.append({"name": provider["name"], "model": provider["model"], "health": health,
-                           "requests_today": reqs, "request_limit": provider["daily_request_limit"],
-                           "tokens_today": tokens, "token_limit": provider["daily_token_limit"]})
+            state = _provider_availability(conn, provider, day)
+            result.append({"name": provider["name"], "model": provider["model"],
+                           "health": state["health"], "available": state["available"],
+                           "availability_reason": state["reason"],
+                           "cooldown_reason": state["cooldown_reason"],
+                           "cooldown_until": state["retry_at"],
+                           "cooldown_remaining_seconds": state["remaining_seconds"],
+                           "requests_today": state["requests"],
+                           "request_limit": provider["daily_request_limit"],
+                           "tokens_today": state["tokens"],
+                           "token_limit": provider["daily_token_limit"]})
         return result
     finally:
         conn.close()
 
 
-def quota_available(conn: sqlite3.Connection, provider: dict[str, Any], day: str) -> tuple[bool, int]:
-    row = conn.execute("SELECT requests,tokens,cooldown_until,exhausted FROM provider_usage WHERE provider=? AND day=?",
+def _next_utc_midnight() -> float:
+    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+    return datetime.combine(tomorrow, datetime.min.time(), timezone.utc).timestamp()
+
+
+def _provider_availability(conn: sqlite3.Connection, provider: dict[str, Any],
+                           day: str) -> dict[str, Any]:
+    row = conn.execute("SELECT requests,tokens,failures,cooldown_until,next_allowed_at,exhausted,cooldown_reason "
+                       "FROM provider_usage WHERE provider=? AND day=?",
                        (provider["name"], day)).fetchone()
-    requests, tokens, cooldown, exhausted = (int(row[0]), int(row[1]), float(row[2]), bool(row[3])) if row else (0, 0, 0.0, False)
-    if exhausted or requests >= provider["daily_request_limit"] or tokens >= provider["daily_token_limit"] or cooldown > time.time():
+    requests, tokens, failures, cooldown, next_slot, exhausted, recorded_reason = (
+        (int(row[0]), int(row[1]), int(row[2]), float(row[3]), float(row[4]), bool(row[5]), str(row[6] or ""))
+        if row else (0, 0, 0, 0.0, 0.0, False, ""))
+    at = time.time()
+    reason = ""
+    retry_at: float | None = None
+    health = "healthy" if requests else "untested"
+    if provider.get("api_key_env") and not os.getenv(provider["api_key_env"]):
+        health, reason = "credential-missing", f"Set {provider['api_key_env']} to enable this provider"
+    elif exhausted:
+        health = "provider-allowance-exhausted"
+        reason = recorded_reason or "upstream free allowance is exhausted"
+        retry_at = cooldown if cooldown > at else _next_utc_midnight()
+    elif cooldown > at:
+        health = "cooldown"
+        reason = recorded_reason or "provider is in cooldown after a failed request"
+        retry_at = cooldown
+    elif requests >= int(provider["daily_request_limit"]):
+        health, reason, retry_at = "daily-request-cap", "local daily request cap reached", _next_utc_midnight()
+    elif tokens >= int(provider["daily_token_limit"]):
+        health, reason, retry_at = "daily-token-cap", "local daily token cap reached", _next_utc_midnight()
+    elif next_slot > at:
+        health = "rate-limited"
+        reason = "waiting for the local minimum interval between provider requests"
+        retry_at = next_slot
+    remaining = max(0, int(retry_at - at + 0.999)) if retry_at is not None else 0
+    return {"available": not reason, "health": health, "reason": reason,
+            "cooldown_reason": (recorded_reason or reason) if retry_at is not None else "",
+            "retry_at": datetime.fromtimestamp(retry_at, timezone.utc).isoformat(timespec="seconds")
+            if retry_at is not None else None,
+            "remaining_seconds": remaining, "requests": requests, "tokens": tokens,
+            "failures": failures, "retry_at_epoch": retry_at}
+
+
+def quota_available(conn: sqlite3.Connection, provider: dict[str, Any], day: str) -> tuple[bool, int]:
+    status = _provider_availability(conn, provider, day)
+    if not status["available"]:
         return False, 0
-    return True, provider["daily_token_limit"] - tokens
+    return True, provider["daily_token_limit"] - status["tokens"]
 
 
-def _mark_provider_exhausted(conn: sqlite3.Connection, provider: str, day: str) -> None:
+def _mark_provider_exhausted(conn: sqlite3.Connection, provider: str, day: str,
+                             reason: str = "upstream free allowance is exhausted") -> None:
     next_day = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(days=1)
-    conn.execute("""INSERT INTO provider_usage(provider,day,exhausted,cooldown_until)
-        VALUES(?,?,1,?) ON CONFLICT(provider,day) DO UPDATE SET
-        exhausted=1,cooldown_until=MAX(cooldown_until,excluded.cooldown_until)""",
-        (provider, day, next_day.timestamp()))
+    conn.execute("""INSERT INTO provider_usage(provider,day,exhausted,cooldown_until,cooldown_reason)
+        VALUES(?,?,1,?,?) ON CONFLICT(provider,day) DO UPDATE SET
+        exhausted=1,cooldown_until=MAX(cooldown_until,excluded.cooldown_until),
+        cooldown_reason=excluded.cooldown_reason""",
+        (provider, day, next_day.timestamp(), reason[:300]))
     conn.commit()
 
 
@@ -1264,6 +1325,10 @@ def _provider_exhaustion_signal(provider: dict[str, Any], *, error: urllib.error
             body = b""
         finally:
             error.close()
+        try:
+            error._workforce_error_body = body
+        except AttributeError:
+            pass
         if payload is None and body:
             try:
                 payload = json.loads(body)
@@ -1281,15 +1346,87 @@ def _provider_exhaustion_signal(provider: dict[str, Any], *, error: urllib.error
     return False, ""
 
 
+def _provider_http_detail(error: urllib.error.HTTPError) -> str:
+    raw = getattr(error, "_workforce_error_body", b"")
+    if not raw:
+        try:
+            raw = error.read(65536)
+        except OSError:
+            raw = b""
+        finally:
+            error.close()
+    if not raw:
+        return ""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return _sanitize_diagnostic_text(raw.decode("utf-8", errors="replace"), 240)
+    if isinstance(payload, dict):
+        detail = payload.get("error", payload)
+        if isinstance(detail, dict):
+            values = [detail.get(key) for key in ("code", "type", "message", "detail")]
+            text = "; ".join(str(value) for value in values if isinstance(value, (str, int, float)))
+            return _sanitize_diagnostic_text(text, 240)
+        if isinstance(detail, str):
+            return _sanitize_diagnostic_text(detail, 240)
+    return ""
+
+
+def _is_provider_allowance_exhausted(provider: dict[str, Any], *,
+                                     error: urllib.error.HTTPError | None = None,
+                                     payload: Any = None) -> tuple[bool, str]:
+    """Only treat explicit upstream quota signals as a daily allowance exhaustion."""
+    if provider.get("name") != "Kilo Code":
+        return False, ""
+    if error is not None and error.code == 429:
+        return True, "HTTP 429 indicates the shared provider allowance is exhausted"
+    if _payload_error_code(payload) == "PROMOTION_MODEL_LIMIT_REACHED":
+        return True, "PROMOTION_MODEL_LIMIT_REACHED"
+    return False, ""
+
+
+def _safe_provider_detail(value: Any) -> str:
+    detail = str(value).replace("\r", " ").replace("\n", " ")
+    for name in ("KILO_API_KEY", "OVH_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY"):
+        secret = os.getenv(name)
+        if secret:
+            detail = detail.replace(secret, "[redacted]")
+    detail = re.sub(r"(?i)(bearer\s+)[a-z0-9._~+/-]+=*", r"\1[redacted]", detail)
+    return detail[:240]
+
+
+def _retry_after_seconds(error: urllib.error.HTTPError | None) -> int | None:
+    if error is None:
+        return None
+    try:
+        value = error.headers.get("Retry-After", "").strip()
+        if value.isdigit():
+            return min(86400, max(1, int(value)))
+        if value:
+            parsed = email.utils.parsedate_to_datetime(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return min(86400, max(1, int(parsed.timestamp() - time.time() + 0.999)))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
 def _record_provider(conn: sqlite3.Connection, provider: str, day: str, *, tokens: int = 0,
                      failure: bool = False, request: bool = True,
-                     cooldown_seconds: int = 300) -> None:
+                     cooldown_seconds: int = 300, cooldown_reason: str = "",
+                     clear_cooldown: bool = False) -> None:
     increment = 1 if request else 0
-    conn.execute("""INSERT INTO provider_usage(provider,day,requests,tokens,failures,cooldown_until)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(provider,day) DO UPDATE SET
+    until = time.time() + cooldown_seconds if failure else 0
+    conn.execute("""INSERT INTO provider_usage(provider,day,requests,tokens,failures,cooldown_until,cooldown_reason)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,day) DO UPDATE SET
         requests=requests+excluded.requests,tokens=MAX(0,tokens+excluded.tokens),failures=failures+excluded.failures,
-        cooldown_until=MAX(cooldown_until,excluded.cooldown_until)""",
-        (provider, day, increment, tokens, int(failure), time.time() + (cooldown_seconds if failure else 0)))
+        cooldown_until=CASE WHEN ? THEN 0 WHEN excluded.cooldown_until>0
+                            THEN MAX(cooldown_until,excluded.cooldown_until) ELSE cooldown_until END,
+        cooldown_reason=CASE WHEN ? THEN '' WHEN excluded.cooldown_until>0
+                             THEN excluded.cooldown_reason ELSE cooldown_reason END""",
+        (provider, day, increment, tokens, int(failure), until,
+         cooldown_reason[:300] if failure else "", int(clear_cooldown), int(clear_cooldown)))
     conn.commit()
 
 
@@ -1333,8 +1470,17 @@ def complete(messages: list[dict[str, str]]) -> str:
     day = datetime.now(timezone.utc).date().isoformat()
     conn = db()
     failures: list[str] = []
+    retry_times: list[float] = []
     try:
         for provider in providers:
+            availability = _provider_availability(conn, provider, day)
+            if not availability["available"]:
+                failures.append(provider["name"] + ": " + availability["reason"]
+                                + (f"; retry in {availability['remaining_seconds']}s"
+                                   if availability["remaining_seconds"] else ""))
+                if availability["retry_at_epoch"] is not None:
+                    retry_times.append(float(availability["retry_at_epoch"]))
+                continue
             # Keep enough room for prompt + completion under the owner's token cap.
             estimated_prompt = sum(len(m.get("content", "").encode("utf-8")) for m in messages) // 3 + 32
             headers = {"Content-Type": "application/json", "User-Agent": "SevenAgentWorkforce/0.1"}
@@ -1345,6 +1491,10 @@ def complete(messages: list[dict[str, str]]) -> str:
                 continue
             max_tokens = _reserve_provider(conn, provider, day, estimated_prompt)
             if max_tokens is None:
+                _, remaining = quota_available(conn, provider, day)
+                if remaining < estimated_prompt + 32:
+                    failures.append(provider["name"] + ": local daily token cap cannot fit this request")
+                    retry_times.append(_next_utc_midnight())
                 continue
             _wait_for_provider_slot(conn, provider, day)
             if (STATE / "STOP").exists():
@@ -1366,8 +1516,16 @@ def complete(messages: list[dict[str, str]]) -> str:
                 exhausted, reason = _provider_exhaustion_signal(
                     provider, payload=parsed, headers=response_headers, status=response_status)
                 if exhausted:
-                    _record_provider(conn, provider["name"], day, failure=True, request=False)
-                    _mark_provider_exhausted(conn, provider["name"], day)
+                    quota_exhausted, quota_reason = _is_provider_allowance_exhausted(
+                        provider, payload=parsed)
+                    cooldown_reason = quota_reason or reason
+                    _record_provider(conn, provider["name"], day, failure=True, request=False,
+                                     cooldown_reason=cooldown_reason)
+                    if quota_exhausted:
+                        _mark_provider_exhausted(conn, provider["name"], day, quota_reason)
+                        retry_times.append(_next_utc_midnight())
+                    else:
+                        retry_times.append(time.time() + 300)
                     failures.append(provider["name"] + ": " + reason)
                     continue
                 output = _response_text(parsed["choices"][0]["message"])
@@ -1382,22 +1540,38 @@ def complete(messages: list[dict[str, str]]) -> str:
                 if used_tokens < 0:
                     raise ValueError("invalid provider usage")
                 reserved = estimated_prompt + max_tokens
-                _record_provider(conn, provider["name"], day, tokens=used_tokens - reserved, request=False)
+                _record_provider(conn, provider["name"], day, tokens=used_tokens - reserved,
+                                 request=False, clear_cooldown=True)
                 return output
             except urllib.error.HTTPError as error:
                 exhausted, reason = _provider_exhaustion_signal(provider, error=error)
-                _record_provider(conn, provider["name"], day, failure=True, request=False)
-                if exhausted:
-                    _mark_provider_exhausted(conn, provider["name"], day)
-                    failures.append(provider["name"] + ": " + reason)
+                retry_after = _retry_after_seconds(error)
+                quota_exhausted, quota_reason = _is_provider_allowance_exhausted(provider, error=error)
+                reason = quota_reason if quota_exhausted else (
+                    reason if exhausted else f"HTTP {error.code} from provider")
+                detail = _provider_http_detail(error)
+                cooldown_reason = reason + (": " + detail if detail and detail not in reason else "")
+                _record_provider(conn, provider["name"], day, failure=True, request=False,
+                                 cooldown_seconds=retry_after or 300,
+                                 cooldown_reason=cooldown_reason)
+                if quota_exhausted:
+                    _mark_provider_exhausted(conn, provider["name"], day, quota_reason)
+                    retry_times.append(_next_utc_midnight())
                 else:
-                    failures.append(provider["name"] + f": HTTP {error.code}")
-            except (urllib.error.URLError, TimeoutError, ValueError, KeyError,
-                    TypeError, json.JSONDecodeError):
+                    retry_times.append(time.time() + (retry_after or 300))
+                failures.append(provider["name"] + ": " + cooldown_reason)
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError,
+                    json.JSONDecodeError) as error:
                 # Count every attempted request, then cool down this provider before failover.
-                _record_provider(conn, provider["name"], day, failure=True, request=False)
-                failures.append(provider["name"] + ": request failed")
-        raise RuntimeError("no eligible free provider available" + (" (" + "; ".join(failures) + ")" if failures else ""))
+                detail = _safe_provider_detail(error) or "request failed"
+                cooldown_reason = type(error).__name__ + ": " + detail
+                _record_provider(conn, provider["name"], day, failure=True, request=False,
+                                 cooldown_reason=cooldown_reason)
+                retry_times.append(time.time() + 300)
+                failures.append(provider["name"] + ": " + cooldown_reason)
+        retry_at = min(retry_times) if retry_times else None
+        raise ProviderUnavailable("no eligible free provider available"
+                                  + (" (" + "; ".join(failures) + ")" if failures else ""), retry_at)
     finally:
         conn.close()
 
@@ -1526,8 +1700,11 @@ def run_one(conn: sqlite3.Connection) -> tuple[int, str] | None:
     conn.commit()
     try:
         status, result = perform(conn, task)
+    except ProviderUnavailable as error:
+        status = "queued"
+        result = "Waiting for a free provider: " + _safe_provider_detail(error)
     except Exception as error:
-        status, result = "failed", f"{type(error).__name__}: {str(error)[:160]}"
+        status, result = "failed", f"{type(error).__name__}: {_safe_provider_detail(error)}"
     conn.execute("UPDATE tasks SET state=?,result=?,updated=? WHERE id=?",
                  (status, result, now(), tid))
     conn.commit()
@@ -1591,6 +1768,14 @@ def task_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         "SELECT id,role,instruction,state,depth,parent_id,result,created,updated FROM tasks ORDER BY id")]
 
 
+def retry_task(conn: sqlite3.Connection, task_id: int) -> bool:
+    """Requeue one failed task; queued, running, and completed tasks are untouched."""
+    cursor = conn.execute("UPDATE tasks SET state='queued',result=NULL,updated=? "
+                          "WHERE id=? AND state='failed'", (now(), task_id))
+    conn.commit()
+    return cursor.rowcount == 1
+
+
 def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
     if host not in {"127.0.0.1", "localhost"}:
         raise ValueError("dashboard is local-only; use 127.0.0.1")
@@ -1629,9 +1814,9 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
                     local.close()
                 try:
                     providers = provider_status()
-                except RuntimeError:
+                except (RuntimeError, ValueError, OSError):
                     providers = []
-                provider_ready = (bool(providers)
+                provider_ready = (any(provider.get("available") for provider in providers)
                                   and os.getenv("LLM_APPROVED_FOR_USE", "no").lower() == "yes")
                 self._json(200, {"employees": [
                     {"id": role, "name": role.title(),
@@ -1658,7 +1843,9 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
                 "<tr><td>" + str(t["id"]) + "</td><td>" + html.escape(t["role"])
                 + "</td><td>" + html.escape(t["state"]) + "</td><td>"
                 + html.escape(t["instruction"][:150]) + "</td><td><pre>"
-                + html.escape((t["result"] or "")[:1500]) + "</pre></td></tr>" for t in rows)
+                + html.escape((t["result"] or "")[:1500]) + "</pre></td><td>"
+                + ("<button data-retry='" + str(t["id"]) + "'>Retry</button>" if t["state"] == "failed" else "")
+                + "</td></tr>" for t in rows)
             page = (
                 "<!doctype html><html lang='en'><meta charset='utf-8'>"
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -1674,9 +1861,10 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
                 "table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid var(--line);padding:10px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-size:12px}pre{white-space:pre-wrap;word-break:break-word;max-width:440px;margin:0;color:#d4dacd}small{color:var(--muted)}@media(max-width:700px){.grid{grid-template-columns:1fr}.top{align-items:flex-start;flex-direction:column}table{font-size:13px}}"
                 "</style><main><header class='top'><div><h1>workforce <span>// hq</span></h1><p>local operations console · real queue and activity from SQLite</p></div><div><span class='tag' id='runstate'>connecting…</span> <button class='stop' id='toggle'>Emergency stop</button></div></header>"
                 "<h2>Employees</h2><section class='people' id='people'>" + cards + "</section>"
-                "<h2>Operations</h2><section class='grid'><div class='panel'><h3>Assign a task</h3><form class='form' id='newtask'><label for='role'>Employee</label><select id='role'>" + "".join("<option value='" + html.escape(role) + "'>" + html.escape(role.title()) + "</option>" for role in ROLES) + "</select><label for='instruction'>Task</label><textarea id='instruction' maxlength='1600' required placeholder='Describe a bounded task…'></textarea><button>Queue task</button><small id='message' aria-live='polite'></small></form></div><div class='panel'><h3>Task history</h3><table><thead><tr><th>ID</th><th>Employee</th><th>Status</th><th>Task / result</th></tr></thead><tbody id='tasks'>" + table + "</tbody></table></div></section>"
+                "<h2>Provider availability</h2><section class='panel'><table><thead><tr><th>Provider / model</th><th>Status</th><th>Quota and retry</th></tr></thead><tbody id='providers'><tr><td colspan='3'>Checking approved providers…</td></tr></tbody></table></section>"
+                "<h2>Operations</h2><section class='grid'><div class='panel'><h3>Assign a task</h3><form class='form' id='newtask'><label for='role'>Employee</label><select id='role'>" + "".join("<option value='" + html.escape(role) + "'>" + html.escape(role.title()) + "</option>" for role in ROLES) + "</select><label for='instruction'>Task</label><textarea id='instruction' maxlength='1600' required placeholder='Describe a bounded task…'></textarea><button>Queue task</button><small id='message' aria-live='polite'></small></form></div><div class='panel'><h3>Task history</h3><table><thead><tr><th>ID</th><th>Employee</th><th>Status</th><th>Task / result</th><th>Action</th></tr></thead><tbody id='tasks'>" + table + "</tbody></table></div></section>"
                 "<h2>Activity</h2><div class='panel' id='activity'><small>Loading real worker observations…</small></div></main>"
-                "<script>const esc=s=>String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));async function refresh(){try{const d=await(await fetch('/api/state',{cache:'no-store'})).json();document.getElementById('runstate').textContent=d.stopped?'paused · emergency stop':d.provider_ready?'local worker · provider ready':'waiting for provider · tasks remain queued';document.getElementById('toggle').textContent=d.stopped?'Resume':'Emergency stop';document.getElementById('toggle').classList.toggle('stop',!d.stopped);document.getElementById('people').innerHTML=d.employees.map(e=>`<article class=person><h3><i class='dot ${e.status}'></i>${esc(e.name)}</h3><span class=muted>${esc(e.status)} · ${e.completed} completed</span></article>`).join('');document.getElementById('tasks').innerHTML=d.tasks.map(t=>`<tr><td>#${t.id}</td><td>${esc(t.role)}</td><td>${esc(t.state)}</td><td>${esc(t.instruction)}<pre>${esc(t.result)}</pre></td></tr>`).join('');document.getElementById('activity').innerHTML=d.activity.length?d.activity.map(a=>`<p><small>${esc(a.created)} · task #${a.task_id} · ${esc(a.kind)}</small><br>${esc(a.body.slice(0,600))}</p>`).join(''):'<small>No worker activity recorded yet.</small>'}catch(e){document.getElementById('runstate').textContent='backend unavailable'}}document.getElementById('newtask').onsubmit=async e=>{e.preventDefault();const m=document.getElementById('message');try{const r=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:document.getElementById('role').value,instruction:document.getElementById('instruction').value})});const d=await r.json();if(!r.ok)throw Error(d.error);m.textContent=`Task #${d.id} queued`;document.getElementById('instruction').value='';refresh()}catch(x){m.textContent=x.message}};document.getElementById('toggle').onclick=async()=>{const paused=document.getElementById('runstate').textContent.startsWith('paused');await fetch('/api/'+(paused?'resume':'stop'),{method:'POST'});refresh()};refresh();setInterval(refresh,5000)</script></html>")
+                "<script>const esc=s=>String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));async function refresh(){try{const d=await(await fetch('/api/state',{cache:'no-store'})).json();document.getElementById('runstate').textContent=d.stopped?'paused · emergency stop':d.provider_ready?'local worker · provider ready':'waiting for provider · tasks remain queued';document.getElementById('toggle').textContent=d.stopped?'Resume':'Emergency stop';document.getElementById('toggle').classList.toggle('stop',!d.stopped);document.getElementById('people').innerHTML=d.employees.map(e=>`<article class=person><h3><i class='dot ${e.status}'></i>${esc(e.name)}</h3><span class=muted>${esc(e.status)} · ${e.completed} completed</span></article>`).join('');document.getElementById('tasks').innerHTML=d.tasks.map(t=>`<tr><td>#${t.id}</td><td>${esc(t.role)}</td><td>${esc(t.state)}</td><td>${esc(t.instruction)}<pre>${esc(t.result)}</pre></td><td>${t.state==='failed'?`<button data-retry='${t.id}'>Retry</button>`:''}</td></tr>`).join('');document.getElementById('providers').innerHTML=d.providers.length?d.providers.map(p=>`<tr><td>${esc(p.name)}<br><small>${esc(p.model)}</small></td><td>${esc(p.health)}${p.availability_reason?`<br><small>${esc(p.availability_reason)}</small>`:''}</td><td>${p.requests_today}/${p.request_limit} requests · ${p.tokens_today}/${p.token_limit} tokens${p.cooldown_reason?`<br><small>${esc(p.cooldown_reason)} · retry in ${p.cooldown_remaining_seconds}s</small>`:''}</td></tr>`).join(''):'<tr><td colspan=3>No approved provider configuration</td></tr>';document.getElementById('activity').innerHTML=d.activity.length?d.activity.map(a=>`<p><small>${esc(a.created)} · task #${a.task_id} · ${esc(a.kind)}</small><br>${esc(a.body.slice(0,600))}</p>`).join(''):'<small>No worker activity recorded yet.</small>'}catch(e){document.getElementById('runstate').textContent='backend unavailable'}}document.getElementById('tasks').onclick=async e=>{const b=e.target.closest('[data-retry]');if(!b)return;b.disabled=true;const r=await fetch('/api/tasks/'+b.dataset.retry+'/retry',{method:'POST'});if(!r.ok)b.disabled=false;refresh()};document.getElementById('newtask').onsubmit=async e=>{e.preventDefault();const m=document.getElementById('message');try{const r=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:document.getElementById('role').value,instruction:document.getElementById('instruction').value})});const d=await r.json();if(!r.ok)throw Error(d.error);m.textContent=`Task #${d.id} queued`;document.getElementById('instruction').value='';refresh()}catch(x){m.textContent=x.message}};document.getElementById('toggle').onclick=async()=>{const paused=document.getElementById('runstate').textContent.startsWith('paused');await fetch('/api/'+(paused?'resume':'stop'),{method:'POST'});refresh()};refresh();setInterval(refresh,5000)</script></html>")
             body = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1695,6 +1883,16 @@ def dashboard(conn: sqlite3.Connection, host: str, port: int) -> None:
             if self.path in {"/api/stop", "/api/resume"}:
                 (STATE / "STOP").touch() if self.path == "/api/stop" else (STATE / "STOP").unlink(missing_ok=True)
                 self._json(200, {"stopped": self.path == "/api/stop"})
+                return
+            retry_match = re.fullmatch(r"/api/tasks/(\d+)/retry", self.path)
+            if retry_match:
+                local = db()
+                try:
+                    changed = retry_task(local, int(retry_match.group(1)))
+                finally:
+                    local.close()
+                self._json(200 if changed else 409,
+                           {"state": "queued"} if changed else {"error": "only failed tasks can be retried"})
                 return
             if self.path != "/api/tasks":
                 self._json(404, {"error": "not found"})
@@ -1729,6 +1927,8 @@ def main() -> int:
     run = sub.add_parser("run")
     run.add_argument("--once", action="store_true")
     run.add_argument("--max-tasks", type=int, default=7)
+    retry = sub.add_parser("retry", help="safely requeue a failed task")
+    retry.add_argument("task_id", type=int)
     worker = sub.add_parser("worker", help="continuously process queued local tasks")
     worker.add_argument("--poll-seconds", type=float, default=5)
     sub.add_parser("status")
@@ -1775,6 +1975,12 @@ def main() -> int:
                          ensure_ascii=False, indent=2))
     elif args.command == "results":
         print(json.dumps(task_rows(conn), ensure_ascii=False, indent=2))
+    elif args.command == "retry":
+        retried = retry_task(conn, args.task_id)
+        print("task requeued" if retried else "task is not failed or does not exist")
+        if not retried:
+            conn.close()
+            return 1
     elif args.command == "providers":
         try:
             print(json.dumps(provider_status(), ensure_ascii=False, indent=2))

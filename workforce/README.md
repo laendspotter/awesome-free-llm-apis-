@@ -15,7 +15,7 @@ features:
 - continuous local queue worker; interrupted tasks are requeued safely because employees have no external action executor
 - optional Discord slash-command bot with idempotent channels/roles, verified guild owner role assignment, task intake, worker results, emergency stop and daily Berlin report
 - pending owner-approval records for publish, customer contact, spending and contracts; approval is auditable and never performs an external action
-- local employee dashboard with live SQLite-backed status/activity, task creation and emergency stop/resume controls
+- local employee dashboard with live SQLite-backed status/activity, provider quota/cooldown reasons, task creation, failed-task retry, and emergency stop/resume controls
 - CLI to start, inspect, pause or queue tasks
 - Python 3.11+ standard library core; Discord support uses the free optional dependency in `workforce/requirements.txt`
 
@@ -57,7 +57,7 @@ To check an explicitly free, anonymous Kilo model separately from production dis
 
 This fetches the current model list and sends an unauthenticated OpenAI-compatible chat completion using `messages` and `max_tokens: 128` for diagnostics. It omits `temperature` so reasoning models can use the completion budget. Text content may be returned as a string or text blocks; router-selected model IDs and extra reasoning metadata are accepted. On a model-specific error it tries other currently listed explicitly free models while local quota remains; HTTP 429 and `x-should-retry: false` stop further attempts. Sanitized HTTP status, exception text, safe response headers, and a bounded response excerpt are saved per model attempt. It writes only a diagnostic report, does not enable production, and does not bypass local quota accounting or provider exhaustion signals. A successful diagnostic is not production eligibility approval.
 
-Each auto-discovered keyless provider receives local caps of 100 requests and 20,000 estimated tokens per UTC day. These are conservative local ceilings, separate from provider quotas. Requests reserve worst-case prompt/output tokens before sending. Kilo HTTP 429, `x-should-retry: false`, and `PROMOTION_MODEL_LIMIT_REACHED` mark Kilo exhausted for the UTC day so later tasks do not call it again. A SQLite rate-slot lease enforces a minimum 35-second interval per provider across separate worker processes, respecting OVH's published 2 requests/minute/model. No paid fallback exists. If network access, source evidence, or canaries fail, no provider is approved; the worker and dashboard still start, show `waiting for provider`, and preserve queued tasks.
+Each auto-discovered keyless provider receives local caps of 100 requests and 20,000 estimated tokens per UTC day. These are conservative local ceilings, separate from provider quotas. Requests reserve worst-case prompt/output tokens before sending. Kilo HTTP 429 and `PROMOTION_MODEL_LIMIT_REACHED` stop Kilo until the UTC-day reset. `x-should-retry: false` stops the current attempt and starts a local cooldown; it does not by itself claim the provider allowance is exhausted. Other transport failures use a five-minute local cooldown, honoring a valid `Retry-After` header when present. A SQLite rate-slot lease enforces a minimum 35-second interval per provider across separate worker processes, respecting OVH's published 2 requests/minute/model. No paid fallback exists. If no approved provider is available, the worker leaves tasks queued and resumes them on a later poll. The dashboard shows the recorded provider reason and remaining retry time. Failed task retries are explicit (`python -m workforce retry TASK_ID` or the dashboard Retry button) and only affect failed tasks.
 
 For always-on local operation, start the worker from the repository root:
 
@@ -68,8 +68,9 @@ Single-run commands remain available:
     python -m workforce run --once
     python -m workforce results
     python -m workforce run --max-tasks 7
+    python -m workforce retry 12
 
-work is sequential; consecutive model requests are spaced at least 35 seconds by default. Per-provider request/token counters, including canaries, are stored in SQLite and reset on UTC day boundaries. Transport/HTTP failures cause a 5-minute local provider cooldown and failover only among generated/approved candidates. Provider-side token accounting can differ; local ceilings are conservative. No live provider request has been verified in this environment yet.
+work is sequential; consecutive model requests are spaced at least 35 seconds by default (`LLM_MIN_INTERVAL_SECONDS` can raise the interval). Per-provider request/token counters, including canaries, are stored in SQLite and reset on UTC day boundaries. Provider-side token accounting can differ; local ceilings are conservative. The worker and dashboard do not need an inference key to start. Kilo is anonymous; OVH's anonymous route is also keyless. Current code does not auto-register the catalogue's keyed providers: they still need a separately reviewed and live-tested integration before production activation. No live provider request has been verified in this cloud environment.
 
 ## Discord (optional)
 
