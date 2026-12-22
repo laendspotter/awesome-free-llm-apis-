@@ -542,8 +542,11 @@ class WorkforceTests(unittest.TestCase):
         class Response(io.BytesIO):
             def __enter__(self): return self
             def __exit__(self, *args): self.close()
-        reply = json.dumps({"choices": [{"message": {"content": [{"type": "text", "text": "OK"}]}}],
-                            "usage": {"total_tokens": 7}}).encode()
+        reply = json.dumps({"model": "nvidia/nemotron-3.5-super-vl:free",
+                            "choices": [{"message": {"role": "assistant", "content": "OK",
+                                                        "reasoning": None, "reasoning_details": []},
+                                         "finish_reason": "stop"}],
+                            "usage": {"total_tokens": 63, "cost": 0}}).encode()
         provider = {"name": "Kilo Code", "base_url": "https://ai-gateway.kilo.ai/api/v1",
                     "model": "kilo-auto/free", "keyless": True, "free": True,
                     "daily_request_limit": 100, "daily_token_limit": 20000}
@@ -551,21 +554,52 @@ class WorkforceTests(unittest.TestCase):
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
                     patch.object(agents, "OPENER") as opener:
                 opener.open.return_value = Response(reply)
-                self.assertEqual(agents._probe_keyless_provider(provider), (True, "non-empty unauthenticated chat completion verified"))
+                details = {}
+                self.assertEqual(agents._probe_keyless_provider(provider, diagnostics=details),
+                                 (True, "non-empty unauthenticated chat completion verified"))
                 request = opener.open.call_args.args[0]
                 self.assertIsNone(request.get_header("Authorization"))
                 self.assertEqual(request.full_url,
                                  "https://ai-gateway.kilo.ai/api/v1/chat/completions")
                 payload = json.loads(request.data)
                 self.assertEqual(payload["model"], "kilo-auto/free")
-                self.assertEqual(payload["max_completion_tokens"], 8)
-                self.assertFalse(payload["stream"])
-                self.assertNotIn("max_tokens", payload)
+                self.assertEqual(payload["max_tokens"], 128)
+                self.assertNotIn("max_completion_tokens", payload)
                 self.assertNotIn("temperature", payload)
+                self.assertEqual(set(payload), {"model", "messages", "max_tokens"})
+                self.assertEqual(details["returned_model"], "nvidia/nemotron-3.5-super-vl:free")
+                self.assertEqual(details["http_status"], 200)
                 conn = agents.db()
                 usage = conn.execute("SELECT requests,tokens,failures FROM provider_usage").fetchone()
-                self.assertEqual(tuple(usage), (1, 7, 0))
+                self.assertEqual(tuple(usage), (1, 63, 0))
                 conn.close()
+
+    def test_employee_inference_accepts_router_selected_reasoning_response(self):
+        class Response(io.BytesIO):
+            status = 200
+            headers = Message()
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        reply = json.dumps({"model": "nvidia/nemotron-3.5-super-vl:free",
+                            "choices": [{"message": {"role": "assistant", "content": "OK",
+                                                        "reasoning": None, "reasoning_details": []},
+                                         "finish_reason": "stop"}],
+                            "usage": {"total_tokens": 63, "cost": 0}}).encode()
+        provider = {"name": "Kilo Code", "base_url": "https://ai-gateway.kilo.ai/api/v1",
+                    "model": "kilo-auto/free", "api_key_env": "", "daily_request_limit": 100,
+                    "daily_token_limit": 20000}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agents, "STATE", Path(tmp)), \
+                    patch.object(agents, "DB", Path(tmp) / "db.sqlite3"), \
+                    patch.object(agents, "config", return_value=[provider]), \
+                    patch.object(agents, "OPENER") as opener:
+                opener.open.return_value = Response(reply)
+                self.assertEqual(agents.complete([{"role": "user", "content": "Reply with OK"}]), "OK")
+                request = opener.open.call_args.args[0]
+                payload = json.loads(request.data)
+                self.assertEqual(payload["model"], "kilo-auto/free")
+                self.assertIn("max_tokens", payload)
+                self.assertNotIn("temperature", payload)
 
     def test_keyless_probe_exposes_sanitized_http_diagnostics(self):
         from urllib.error import HTTPError

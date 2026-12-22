@@ -64,6 +64,8 @@ ALLOWED_DOCS = {
 GATEWAY_DOC_MAX_BYTES = 2 * 1024 * 1024
 GATEWAY_DOC_MAX_REDIRECTS = 3
 GATEWAY_DOC_TIMEOUT = 18
+KILO_DIAGNOSTIC_PROMPT_ESTIMATE = 64
+KILO_DIAGNOSTIC_MAX_TOKENS = 128
 MAX_STEPS = 5
 MAX_DELEGATIONS = 2
 MAX_DEPTH = 2
@@ -672,6 +674,8 @@ def _capture_probe_details(details: dict[str, Any] | None, *, status: int | None
         details["response_excerpt"] = _sanitize_diagnostic_text(raw.decode("utf-8", errors="replace"))
     if isinstance(payload, dict):
         details["response_json_keys"] = sorted(str(key)[:100] for key in payload.keys())[:40]
+        if isinstance(payload.get("model"), str):
+            details["returned_model"] = _sanitize_diagnostic_text(payload["model"], 200)
         choices = payload.get("choices")
         if isinstance(choices, list):
             details["choice_count"] = len(choices)
@@ -712,18 +716,22 @@ def _probe_keyless_provider(candidate: dict[str, Any], *,
                             "exception_type": None, "exception_message": None,
                             "provider_exhausted": False, "model_specific_failure": False})
     day = datetime.now(timezone.utc).date().isoformat()
-    estimate = 64
+    estimate = KILO_DIAGNOSTIC_PROMPT_ESTIMATE
     conn = db()
     try:
-        max_tokens = _reserve_provider(conn, provider, day, estimate, max_completion=8)
+        max_tokens = _reserve_provider(conn, provider, day, estimate,
+                                       max_completion=KILO_DIAGNOSTIC_MAX_TOKENS)
         if max_tokens is None:
             return False, "local request/token cap blocks the canary"
         _wait_for_provider_slot(conn, provider, day)
         if (STATE / "STOP").exists():
             return False, "emergency stop is active"
+        # A reasoning route can spend several tokens before emitting content;
+        # the previous 8-token canary could therefore trip the no-text ValueError.
+        # Use the max_tokens field Kilo's successful Chat Completions request uses.
         body = json.dumps({"model": provider["model"], "messages":[
             {"role":"user","content":"Reply with exactly OK."}],
-            "max_completion_tokens": max_tokens, "stream": False}).encode()
+            "max_tokens": max_tokens}).encode()
         request = urllib.request.Request(provider["base_url"] + "/chat/completions", data=body,
                                          headers={"Content-Type":"application/json",
                                                   "User-Agent":"SevenAgentWorkforce/0.1"}, method="POST")
@@ -835,7 +843,7 @@ def _diagnostic_quota_available(candidate: dict[str, Any]) -> bool:
     conn = db()
     try:
         available, remaining = quota_available(conn, candidate, day)
-        return available and remaining >= 72  # 64 token request estimate + 8 completion tokens
+        return available and remaining >= KILO_DIAGNOSTIC_PROMPT_ESTIMATE + KILO_DIAGNOSTIC_MAX_TOKENS
     finally:
         conn.close()
 
@@ -1342,7 +1350,7 @@ def complete(messages: list[dict[str, str]]) -> str:
             if (STATE / "STOP").exists():
                 raise RuntimeError("stopped by user")
             payload = json.dumps({"model": provider["model"], "messages": messages,
-                                  "max_completion_tokens": max_tokens, "stream": False}).encode("utf-8")
+                                  "max_tokens": max_tokens}).encode("utf-8")
             if token:
                 headers["Authorization"] = "Bearer " + token
             request = urllib.request.Request(provider["base_url"] + "/chat/completions",
