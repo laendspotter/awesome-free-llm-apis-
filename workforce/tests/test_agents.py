@@ -159,6 +159,39 @@ class WorkforceTests(unittest.TestCase):
                      "2 req/min by IP on each model"):
             self.assertTrue(agents._rate_limit_evidence_match(ovh["name"], rate))
 
+    def test_keyed_provider_model_discovery_filters_paid_models_and_uses_env_key(self):
+        class Response(io.BytesIO):
+            status = 200
+            def __init__(self, value):
+                super().__init__(json.dumps(value).encode())
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close()
+        router = next(p for p in catalogue_candidates(agents.ROOT) if p["name"] == "OpenRouter")
+        groq = next(p for p in catalogue_candidates(agents.ROOT) if p["name"] == "Groq")
+        router_body = {"data": [
+            {"id": "vendor/paid", "pricing": {"prompt": "0.01", "completion": "0.02"}},
+            {"id": "vendor/free:free", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "vendor/paid-but-zero-string", "pricing": {"prompt": "0.01", "completion": "0"}},
+        ]}
+        groq_body = {"data": [{"id": "retired/model"}, {"id": "openai/gpt-oss-120b"}]}
+        with patch.object(agents.socket, "getaddrinfo",
+                          return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]), \
+                patch.object(agents, "OPENER") as opener, \
+                patch.dict("os.environ", {"OPENROUTER_API_KEY": "mock-router-secret",
+                                            "GROQ_API_KEY": "mock-groq-secret"}):
+            opener.open.return_value = Response(router_body)
+            models, detail = agents._discover_openai_free_models(router)
+            self.assertEqual(models, [{"id": "vendor/free:free", "free": True, "listed": True}])
+            self.assertIn("1 current free-tier", detail)
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.get_header("Authorization"), "Bearer mock-router-secret")
+            opener.reset_mock()
+            opener.open.return_value = Response(groq_body)
+            models, _ = agents._discover_openai_free_models(groq)
+            self.assertEqual(models, [{"id": "openai/gpt-oss-120b", "free": True, "listed": True}])
+            self.assertEqual(opener.open.call_args.args[0].get_header("Authorization"),
+                             "Bearer mock-groq-secret")
+
     def test_approval_is_required(self):
         with patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "no"}):
             with self.assertRaises(RuntimeError):
@@ -493,11 +526,14 @@ class WorkforceTests(unittest.TestCase):
                 self.assertEqual(row[0], 170)
                 conn.close()
 
-    def test_catalogue_discovers_only_cited_keyless_candidates(self):
+    def test_catalogue_discovers_keyless_first_and_verified_keyed_candidates(self):
         candidates = catalogue_candidates(agents.ROOT)
-        self.assertEqual([x["name"] for x in candidates], ["Kilo Code", "OVHcloud AI Endpoints"])
-        self.assertTrue(all(x["keyless"] and x["free"] and not x["terms_verified"]
+        self.assertEqual([x["name"] for x in candidates],
+                         ["Kilo Code", "OVHcloud AI Endpoints", "Groq", "OpenRouter"])
+        self.assertTrue(all(x["free"] and not x["terms_verified"]
                             and not x["availability_verified"] for x in candidates))
+        self.assertEqual([x["name"] for x in candidates if x["keyless"]],
+                         ["Kilo Code", "OVHcloud AI Endpoints"])
         self.assertTrue(all(x["free_source_url"].startswith("https://")
                             and x["rate_limit_source_url"].startswith("https://") for x in candidates))
         self.assertTrue(all(all(isinstance(source.get("quote"), str) and source["quote"]
@@ -511,6 +547,9 @@ class WorkforceTests(unittest.TestCase):
         self.assertEqual(kilo["source_date"], "2026-12-21")
         ovh = next(x for x in candidates if x["name"] == "OVHcloud AI Endpoints")
         self.assertEqual(ovh["source_date"], "2026-11-15")
+        self.assertEqual(next(x for x in candidates if x["name"] == "OpenRouter")["api_key_env"],
+                         "OPENROUTER_API_KEY")
+        self.assertEqual(next(x for x in candidates if x["name"] == "Groq")["api_key_env"], "GROQ_API_KEY")
         self.assertTrue(agents.is_explicitly_free_kilo_model({"id": "openrouter/free"}))
         self.assertFalse(agents.is_explicitly_free_kilo_model({"id": "paid/model"}))
         self.assertFalse(agents.is_explicitly_free_kilo_model(
@@ -522,6 +561,8 @@ class WorkforceTests(unittest.TestCase):
         kilo_free_excerpt = "the gateway allows unauthenticated access for free models only."
         kilo_rate_excerpt = "Free models share an IP-based request allowance."
         ovh = "Free anonymous tier (no API key, no signup): 2 requests per minute, per IP and per model."
+        openrouter = next(x for x in catalogue_candidates(agents.ROOT) if x["name"] == "OpenRouter")
+        groq = next(x for x in catalogue_candidates(agents.ROOT) if x["name"] == "Groq")
         def fake_docs(url, **kwargs):
             if url.endswith("/models"):
                 rows = [
@@ -534,15 +575,33 @@ class WorkforceTests(unittest.TestCase):
                 value = kilo_free_excerpt
             elif "usage-and-billing" in url:
                 value = kilo_rate_excerpt
+            elif "openrouter.ai" in url:
+                value = ("If you're using a free model variant (with an ID ending in `:free`), "
+                         "the following limits apply. Less than 10 | 20 | 50; 20 requests per minute "
+                         "and 50 requests per day.")
+            elif "billing-faqs" in url:
+                value = "to upgrade from the free tier to the developer tier, you'll need to provide a valid payment method"
+            elif "console.groq.com" in url:
+                value = "openai/gpt-oss-120b 10 100 8K 200K"
             else:
                 value = ovh
             return json.dumps({"url": url, "text": value})
+        def fake_models(candidate):
+            if candidate["name"] == "OpenRouter":
+                return ([{"id": "google/gemma-4-26b-a4b-it:free", "free": True, "listed": True},
+                         {"id": "nvidia/nemotron-3.5-lightning:free", "free": True, "listed": True}],
+                        "mocked current free OpenRouter model list")
+            return ([{"id": "openai/gpt-oss-120b", "free": True, "listed": True}],
+                    "mocked current Groq free-tier model list")
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(agents, "STATE", Path(tmp)), patch.object(agents, "gateway_docs", side_effect=fake_docs), \
+                    patch.object(agents, "_discover_openai_free_models", side_effect=fake_models), \
                     patch.object(agents, "_probe_keyless_provider", return_value=(True, "mock completion")), \
-                    patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes"}):
+                    patch.dict("os.environ", {"LLM_APPROVED_FOR_USE": "yes",
+                                                "OPENROUTER_API_KEY": "mock-openrouter-token",
+                                                "GROQ_API_KEY": "mock-groq-token"}):
                 report = agents.discover_gateway(probe=True)
-                self.assertEqual(len(report["candidates"]), 2)
+                self.assertEqual(len(report["candidates"]), 4)
                 self.assertTrue(all(x["terms_verified"] and x["availability_verified"]
                                     for x in report["candidates"]))
                 kilo_report = next(x for x in report["candidates"] if x["name"] == "Kilo Code")
@@ -566,16 +625,19 @@ class WorkforceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "pass --confirm-eligibility"):
                     agents.approve_discovered_keyless_gateway(False)
                 names = agents.approve_discovered_keyless_gateway(True)
-                self.assertEqual(names, ["Kilo Code", "OVHcloud AI Endpoints"])
+                self.assertEqual(names, ["Kilo Code", "OVHcloud AI Endpoints", "Groq", "OpenRouter"])
                 owner_evidence = json.loads((Path(tmp) / "gateway-owner-eligibility.json").read_text())
-                self.assertEqual(len(owner_evidence), 2)
+                self.assertEqual(len(owner_evidence), 4)
                 self.assertTrue(all(x["owner_confirmed"] and x["decision"] == "approved"
                                     and set(x["reviewed_scopes"]) == {
                                         "commercial_terms", "age_region", "data_handling"}
                                     for x in owner_evidence))
                 configured = json.loads((Path(tmp) / "gateway-providers.json").read_text())
                 self.assertTrue(all(p["commercial_use_approved"] and p["age_eligibility_confirmed"]
-                                    and p["api_key_env"] == "" for p in configured))
+                                    for p in configured))
+                self.assertEqual({p["name"]: p["api_key_env"] for p in configured},
+                                 {"Kilo Code": "", "OVHcloud AI Endpoints": "",
+                                  "Groq": "GROQ_API_KEY", "OpenRouter": "OPENROUTER_API_KEY"})
                 self.assertEqual([p["name"] for p in agents.config()], names)
                 configured[0]["model"] = "some-paid-model"
                 (Path(tmp) / "gateway-providers.json").write_text(json.dumps(configured))
@@ -668,7 +730,7 @@ class WorkforceTests(unittest.TestCase):
                     patch.object(agents, "gateway_docs", return_value="document unavailable or blocked") as docs, \
                     patch.object(agents, "_probe_keyless_provider") as probe:
                 report = agents.discover_gateway(probe=True)
-                self.assertEqual(docs.call_count, 3)
+                self.assertEqual(docs.call_count, 6)
                 probe.assert_not_called()
                 self.assertTrue(all(p["status"] == "official-source-unavailable"
                                     and p["terms_verified"] is False

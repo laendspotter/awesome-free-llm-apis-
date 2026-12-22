@@ -37,20 +37,22 @@ def is_explicitly_free_kilo_model(model: dict[str, Any]) -> bool:
 
 
 def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
-    """Return keyless OpenAI-compatible candidates with cited, not assumed, evidence.
+    """Return supported OpenAI-compatible candidates with cited evidence.
 
-    Candidate discovery does not approve routes. Kilo's and OVHcloud's free
-    access claims are still subject to live official-source and inference tests.
+    Candidate discovery does not approve routes. Kilo and OVH are anonymous;
+    OpenRouter and Groq require owner-provided free-tier API keys. Every route
+    remains subject to live official-source and inference tests.
     """
     data = json.loads((root / "data.json").read_text(encoding="utf-8"))
     sources = json.loads((root / "sources.json").read_text(encoding="utf-8"))
     source_rows = sources.get("sources", [])
     result: list[dict[str, Any]] = []
+    keyed_openai = {"OpenRouter", "Groq"}
     for provider in data.get("providers", []):
         description = str(provider.get("description", ""))
         desc = _norm(description)
         compatible = ("openai-compatible" in desc or "openai sdk-compatible" in desc
-                      or provider.get("name") == "Kilo Code")
+                      or provider.get("name") == "Kilo Code" or provider.get("name") in keyed_openai)
         if not compatible:
             continue
         free_rows = [s for s in source_rows if s.get("provider") == provider.get("name")
@@ -61,7 +63,7 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
         free_text = _norm(str(free.get("value", "")) + " " + str(free.get("quote", "")))
         keyless = ("no api key" in free_text or "no key" in free_text or "anonymous" in free_text
                    or "unauthenticated" in free_text)
-        if not keyless:
+        if not keyless and provider.get("name") not in keyed_openai:
             continue
         models = provider.get("models", [])
         if provider.get("name") == "OVHcloud AI Endpoints":
@@ -70,6 +72,12 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
             # This seed is replaced during every live discovery by the current
             # model endpoint. It never suffices by itself for owner approval.
             model = next((m for m in models if m.get("id") == "kilo-auto/free"), None)
+        elif provider.get("name") == "OpenRouter":
+            model = next((m for m in models if str(m.get("id", "")).endswith(":free")), None)
+        elif provider.get("name") == "Groq":
+            rated_ids = {s.get("model") for s in source_rows if s.get("provider") == provider.get("name")
+                         and s.get("fact") == "rateLimit" and s.get("model")}
+            model = next((m for m in models if m.get("id") in rated_ids), None)
         else:
             model = next((m for m in models if "free" in _norm(str(m.get("id", "")))), None)
         if not model:
@@ -107,7 +115,8 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
                          + str(rate.get("value", "")) + " " + str(rate.get("quote", "")))
         key = provider["name"]
         model_list_url = provider.get("modelsEndpoint")
-        if not isinstance(model_list_url, str) and provider.get("name") == "Kilo Code":
+        if not isinstance(model_list_url, str) and provider.get("name") in {
+                "Kilo Code", "OpenRouter", "Groq"}:
             model_list_url = base + "/models"
         if model_list_url:
             model_parts = urlsplit(model_list_url)
@@ -121,18 +130,25 @@ def catalogue_candidates(root: Path) -> list[dict[str, Any]]:
             "base_url": base,
             "provider_url": provider.get("url"),
             "model": str(model["id"]),
-            "api_key_env": "",
-            "keyless": True,
+            "api_key_env": ("OPENROUTER_API_KEY" if provider.get("name") == "OpenRouter" else
+                            "GROQ_API_KEY" if provider.get("name") == "Groq" else ""),
+            "keyless": keyless,
+            "source_model_ids": sorted({str(s.get("model")) for s in source_rows
+                                         if s.get("provider") == provider.get("name")
+                                         and s.get("fact") == "rateLimit" and s.get("model")}),
             "free": True,
             "terms_verified": False,
             "availability_verified": False,
             "commercial_use": "unverified",
-            "daily_request_limit": 100,
+            "daily_request_limit": 50 if provider.get("name") in keyed_openai else 100,
             "daily_token_limit": 20000,
             "provider_quota": ({"kind": "dynamic-shared-ip", "published_numeric_limit": None}
-                               if provider.get("name") == "Kilo Code"
-                               else {"kind": "published-provider-quota", "value": rate.get("value", "unknown")}),
-            "local_cap": {"requests_per_utc_day": 100, "tokens_per_utc_day": 20000},
+                               if provider.get("name") == "Kilo Code" else
+                               {"kind": "provider-published", "value": rate.get("value", "unknown"),
+                                "scope": "shared-free-models" if provider.get("name") == "OpenRouter"
+                                else "selected-model" if provider.get("name") == "Groq" else "provider"}),
+            "local_cap": {"requests_per_utc_day": 50 if provider.get("name") in keyed_openai else 100,
+                          "tokens_per_utc_day": 20000},
             "source_date": free.get("reviewedAt") or (rate or {}).get("reviewedAt") or data.get("lastUpdated"),
             "free_source_url": free["url"],
             "evidence_sources": evidence_sources,

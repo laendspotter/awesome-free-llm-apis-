@@ -85,7 +85,7 @@ def gateway_providers() -> list[dict[str, Any]]:
     """Load only generated profiles bound to a successful discovery report.
 
     Limits are local hard caps, not provider-published limits. Exact model IDs
-    must match current keyless candidates from data.json + sources.json.
+    must match a currently listed free candidate from data.json + sources.json.
     """
     path = STATE / "gateway-providers.json"
     if not path.exists():
@@ -99,8 +99,7 @@ def gateway_providers() -> list[dict[str, Any]]:
         raise RuntimeError("generated gateway provider config must be a JSON array")
     candidates = catalogue_candidates(ROOT)
     assert_evidence_is_current(candidates)
-    known = {(p["name"], p["base_url"]): p for p in candidates
-             if p.get("keyless") is True and p.get("free") is True}
+    known = {(p["name"], p["base_url"]): p for p in candidates if p.get("free") is True}
     report_path = STATE / "gateway-discovery.json"
     if not report_path.exists():
         raise RuntimeError("generated gateway config has no matching discovery report; rerun discovery")
@@ -149,6 +148,14 @@ def gateway_providers() -> list[dict[str, Any]]:
                               and any(isinstance(row, dict) and row.get("id") == model
                                       and row.get("free") is True and row.get("listed") is True
                                       for row in live_models))
+        elif candidate is not None and candidate["name"] in {"OpenRouter", "Groq"}:
+            live_models = test.get("available_free_models", []) if isinstance(test, dict) else []
+            selected = test.get("selected_model") if isinstance(test, dict) else None
+            model_verified = (isinstance(test, dict) and test.get("model_list_verified") is True
+                              and selected == model and any(
+                                  isinstance(row, dict) and row.get("id") == model
+                                  and row.get("free") is True and row.get("listed") is True
+                                  for row in live_models))
         try:
             parts = urllib.parse.urlsplit(str(base or ""))
             port = parts.port
@@ -170,7 +177,7 @@ def gateway_providers() -> list[dict[str, Any]]:
                 or item.get("source_url") != candidate["free_source_url"]
                 or not isinstance(item.get("owner_attested_at"), str)
                 or report.get("probe_requested") is not True
-                or not isinstance(test, dict) or test.get("keyless") is not True
+                or not isinstance(test, dict) or test.get("keyless") is not candidate["keyless"]
                 or test.get("free") is not True or not _gateway_report_terms_verified(candidate, test)
                 or test.get("availability_verified") is not True):
             raise RuntimeError("provider must match a currently listed free model and its generated live-verified report")
@@ -182,8 +189,10 @@ def gateway_providers() -> list[dict[str, Any]]:
                 or not isinstance(token_limit, int) or isinstance(token_limit, bool) or token_limit < 1):
             raise RuntimeError("each provider requires positive integer daily request/token limits")
         names.add(name)
+        if item.get("api_key_env", candidate.get("api_key_env", "")) != candidate.get("api_key_env", ""):
+            raise RuntimeError("provider credential environment variable does not match the reviewed provider")
         result.append({"name": name, "base_url": str(base).rstrip("/"), "model": model,
-                       "api_key_env": "", "daily_request_limit": req_limit,
+                       "api_key_env": candidate.get("api_key_env", ""), "daily_request_limit": req_limit,
                        "daily_token_limit": token_limit, "free": True, "terms_verified": True,
                        "availability_verified": True, "commercial_use_approved": True,
                        "age_eligibility_confirmed": True,
@@ -471,6 +480,15 @@ def _rate_limit_evidence_match(name: str, document: str) -> bool:
         count = re.compile(r"\b2\b")
         return any(count.search(clause) and period.search(clause) and ip.search(clause) and model.search(clause)
                    for clause in clauses)
+    if name == "OpenRouter":
+        return ("free model" in normalized and ":free" in normalized
+                and re.search(r"\b20\b", normalized) is not None
+                and re.search(r"\b50\b", normalized) is not None)
+    if name == "Groq":
+        return (re.search(r"\b10\b", normalized) is not None
+                and re.search(r"\b100\b", normalized) is not None
+                and re.search(r"\b(?:8k|8,000)\b", normalized) is not None
+                and re.search(r"\b(?:200k|200,000)\b", normalized) is not None)
     return False
 
 
@@ -497,6 +515,14 @@ def _fact_evidence_match(candidate: dict[str, Any], fact: str, document: str,
                        and ("no api key" in text or "without an api key" in text))
             return matched, ("free anonymous access verified" if matched
                              else "page did not establish free anonymous no-key access")
+        if candidate["name"] == "OpenRouter":
+            matched = ("free model" in text and ":free" in text)
+            return matched, ("explicit :free model variant access verified" if matched
+                             else "page did not establish explicit free model variants")
+        if candidate["name"] == "Groq":
+            matched = "free tier" in text and "provide a valid payment method" in text
+            return matched, ("free account tier documented; paid upgrade requires a payment method"
+                             if matched else "page did not establish the free account tier")
         return False, "no free-access verifier is defined for this provider"
     if fact == "rateLimit":
         if candidate["name"] == "Kilo Code":
@@ -523,6 +549,10 @@ def _official_gateway_doc_hosts(candidate: dict[str, Any]) -> set[str]:
         return {host for host in ALLOWED_DOCS if host == "kilo.ai" or host.endswith(".kilo.ai")}
     if candidate["name"] == "OVHcloud AI Endpoints":
         return {host for host in ALLOWED_DOCS if host == "ovhcloud.com" or host.endswith(".ovhcloud.com")}
+    if candidate["name"] == "OpenRouter":
+        return {host for host in ALLOWED_DOCS if host == "openrouter.ai" or host.endswith(".openrouter.ai")}
+    if candidate["name"] == "Groq":
+        return {host for host in ALLOWED_DOCS if host == "groq.com" or host.endswith(".groq.com")}
     return set()
 
 
@@ -723,10 +753,14 @@ def _model_specific_failure(status: int | None, raw: bytes, payload: Any = None)
 
 def _probe_keyless_provider(candidate: dict[str, Any], *,
                             diagnostics: dict[str, Any] | None = None) -> tuple[bool, str]:
-    """One actual, tiny, unauthenticated inference canary after source checks."""
+    """One actual, tiny free-tier inference canary after source checks."""
     if (STATE / "STOP").exists():
         return False, "emergency stop is active"
     provider = dict(candidate)
+    key_env = provider.get("api_key_env", "")
+    token = os.getenv(key_env, "") if key_env else ""
+    if key_env and not token:
+        return False, f"credential missing: set {key_env} before the free inference canary"
     if diagnostics is not None:
         diagnostics.update({"http_status": None, "response_headers": {}, "response_excerpt": None,
                             "exception_type": None, "exception_message": None,
@@ -748,9 +782,11 @@ def _probe_keyless_provider(candidate: dict[str, Any], *,
         body = json.dumps({"model": provider["model"], "messages":[
             {"role":"user","content":"Reply with exactly OK."}],
             "max_tokens": max_tokens}).encode()
+        headers = {"Content-Type":"application/json", "User-Agent":"SevenAgentWorkforce/0.1"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(provider["base_url"] + "/chat/completions", data=body,
-                                         headers={"Content-Type":"application/json",
-                                                  "User-Agent":"SevenAgentWorkforce/0.1"}, method="POST")
+                                         headers=headers, method="POST")
         try:
             with OPENER.open(request, timeout=30) as response:
                 response_headers = getattr(response, "headers", {})
@@ -852,6 +888,82 @@ def _discover_kilo_free_models(candidate: dict[str, Any]) -> tuple[list[dict[str
     if not free_models:
         return [], "official model endpoint contained no explicitly free models"
     return free_models, f"{len(free_models)} explicitly free models currently listed"
+
+
+def _discover_openai_free_models(candidate: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """Fetch current models from an allowlisted OpenAI-compatible provider API."""
+    url = candidate.get("model_list_url")
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        base = urllib.parse.urlsplit(str(candidate.get("base_url", "")))
+        port = parts.port
+    except ValueError:
+        return [], "official model endpoint URL is invalid"
+    if (parts.scheme != "https" or parts.hostname != base.hostname or port not in (None, 443)
+            or parts.username or parts.password or parts.query or parts.fragment
+            or parts.path != base.path.rstrip("/") + "/models"):
+        return [], "official model endpoint is outside the configured provider host/path"
+    host = parts.hostname.lower()
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        if not addresses or any(not ipaddress.ip_address(row[4][0]).is_global for row in addresses):
+            return [], "model endpoint resolved to a non-public address"
+    except (OSError, ValueError):
+        return [], "model endpoint DNS resolution failed"
+    key_env = candidate.get("api_key_env", "")
+    token = os.getenv(key_env, "") if key_env else ""
+    if key_env and not token:
+        return [], f"credential missing: set {key_env} to discover current models"
+    headers = {"Accept": "application/json", "User-Agent": "SevenAgentWorkforce/0.1"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(str(url), headers=headers, method="GET")
+    try:
+        with OPENER.open(request, timeout=GATEWAY_DOC_TIMEOUT) as response:
+            status = getattr(response, "status", 200)
+            raw = response.read(GATEWAY_DOC_MAX_BYTES + 1)
+        if status != 200:
+            return [], f"official model endpoint returned HTTP {status}"
+        if len(raw) > GATEWAY_DOC_MAX_BYTES:
+            return [], "official model endpoint exceeded 2 MiB response limit"
+        payload = json.loads(raw)
+    except urllib.error.HTTPError as error:
+        return [], f"official model endpoint returned HTTP {error.code}"
+    except (OSError, TimeoutError, ValueError, urllib.error.URLError):
+        return [], "official model endpoint unavailable or returned invalid JSON"
+    rows = payload if isinstance(payload, list) else payload.get("data", []) if isinstance(payload, dict) else []
+    if not isinstance(rows, list):
+        return [], "official model endpoint did not return a model list"
+    source_ids = set(candidate.get("source_model_ids", []))
+    free_models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows[:2000]:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        model_id = row["id"]
+        explicitly_free = model_id.endswith(":free")
+        if candidate.get("name") == "OpenRouter":
+            pricing = row.get("pricing", {})
+            if isinstance(pricing, dict):
+                try:
+                    explicitly_free = explicitly_free or (float(pricing.get("prompt", -1)) == 0
+                                                           and float(pricing.get("completion", -1)) == 0)
+                except (TypeError, ValueError):
+                    pass
+        elif candidate.get("name") == "Groq":
+            # Groq's active model endpoint has no free-tier price marker. Its
+            # published free-tier rate table is model-specific, so intersect
+            # the live endpoint with those sourced IDs.
+            explicitly_free = model_id in source_ids
+        if not explicitly_free or model_id in seen:
+            continue
+        seen.add(model_id)
+        free_models.append({"id": model_id, "free": True, "listed": True})
+    if not free_models:
+        return [], "official model endpoint contained no currently listed eligible free models"
+    preferred = candidate.get("model")
+    free_models.sort(key=lambda row: (row["id"] != preferred, row["id"]))
+    return free_models, f"{len(free_models)} current free-tier models verified against provider terms"
 
 
 def _diagnostic_quota_available(candidate: dict[str, Any]) -> bool:
@@ -1050,6 +1162,18 @@ def discover_gateway(*, probe: bool = False) -> dict[str, Any]:
                 continue
             candidate["model"] = free_models[0]["id"]
             candidate["selected_model"] = candidate["model"]
+        elif candidate["name"] in {"OpenRouter", "Groq"}:
+            free_models, model_detail = _discover_openai_free_models(candidate)
+            candidate["model_list_verified"] = bool(free_models)
+            candidate["model_list_check"] = model_detail
+            candidate["available_free_models"] = free_models
+            if not free_models:
+                candidate["status"] = "official-free-model-list-unavailable"
+                candidate["availability_verified"] = False
+                candidate["verification_error"] = model_detail
+                continue
+            candidate["model"] = free_models[0]["id"]
+            candidate["selected_model"] = candidate["model"]
         if probe:
             if os.getenv("LLM_APPROVED_FOR_USE", "no").lower() != "yes":
                 candidate["status"] = "terms-verified-canary-not-authorized"
@@ -1058,9 +1182,10 @@ def discover_gateway(*, probe: bool = False) -> dict[str, Any]:
             available, detail = _probe_keyless_provider(candidate)
             candidate["availability_verified"] = available
             candidate["availability_check"] = detail
-        candidate["status"] = (("verified-keyless-candidate-manual-evidence"
+        label = "keyless" if candidate["keyless"] else "keyed"
+        candidate["status"] = ((f"verified-{label}-candidate-manual-evidence"
                                 if candidate.get("terms_verification_method") == "manual-owner-review"
-                                else "verified-keyless-candidate") if candidate["availability_verified"]
+                                else f"verified-{label}-candidate") if candidate["availability_verified"]
                                else "terms-verified-canary-not-run" if not probe
                                else "inference-unavailable")
     STATE.mkdir(parents=True, exist_ok=True)
@@ -1070,7 +1195,7 @@ def discover_gateway(*, probe: bool = False) -> dict[str, Any]:
 
 
 def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
-    """Persist only live-tested candidates after one owner terms/eligibility attestation."""
+    """Persist live-tested keyless and credentialed candidates after owner attestation."""
     if not confirm_eligibility:
         raise RuntimeError("review each provider's linked terms and age rules, then pass --confirm-eligibility")
     path = STATE / "gateway-discovery.json"
@@ -1088,7 +1213,7 @@ def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
     current_list = catalogue_candidates(ROOT)
     assert_evidence_is_current(current_list)
     current_candidates = {(p["name"], p["base_url"]): p
-                         for p in current_list if p.get("keyless") and p.get("free")}
+                         for p in current_list if p.get("free")}
     report_hash = hashlib.sha256(path.read_bytes()).hexdigest()
     eligible = []
     for p in report.get("candidates", []):
@@ -1102,7 +1227,15 @@ def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
                                 and any(isinstance(row, dict) and row.get("id") == selected
                                         and row.get("free") is True and row.get("listed") is True
                                         for row in live_models))
-        if (p.get("keyless") is True and p.get("free") is True
+        elif candidate is not None and candidate["name"] in {"OpenRouter", "Groq"}:
+            live_models = p.get("available_free_models", [])
+            selected = p.get("selected_model")
+            model_is_current = (p.get("model_list_verified") is True and selected == p.get("model")
+                                and any(isinstance(row, dict) and row.get("id") == selected
+                                        and row.get("free") is True and row.get("listed") is True
+                                        for row in live_models))
+        if (candidate is not None and p.get("keyless") is candidate.get("keyless")
+                and p.get("free") is True
                 and p.get("availability_verified") is True and model_is_current
                 and _gateway_report_terms_verified(candidate, p)):
             eligible.append(p)
@@ -1132,7 +1265,7 @@ def approve_discovered_keyless_gateway(confirm_eligibility: bool) -> list[str]:
             and r.get("discovery_report_sha256") == report_hash)]
         owner_records.append(owner_record)
         configured.append({"name": p["name"], "base_url": p["base_url"], "model": p["model"],
-                           "api_key_env": "", "free": True, "terms_verified": True,
+                           "api_key_env": p.get("api_key_env", ""), "free": True, "terms_verified": True,
                            "availability_verified": True, "commercial_use_approved": True,
                            "age_eligibility_confirmed": True,
                            "daily_request_limit": p["daily_request_limit"],
@@ -1944,7 +2077,7 @@ def main() -> int:
                             help="currently listed explicit-free model ID; model-specific failures try other listed free models")
     diagnostic.add_argument("--confirm-live-inference", action="store_true",
                              help="confirm one anonymous free-model inference request")
-    gateway_approve = gateway_commands.add_parser("approve", help="generate local config from verified keyless providers")
+    gateway_approve = gateway_commands.add_parser("approve", help="generate config from live-tested free providers")
     gateway_approve.add_argument("--confirm-eligibility", action="store_true",
                                  help="attest that you reviewed current terms, commercial restrictions and age/region eligibility")
     gateway_review = gateway_commands.add_parser("review", help="record owner-reviewed official evidence after retrieval fails")
